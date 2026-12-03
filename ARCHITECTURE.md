@@ -287,12 +287,12 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `database/technical.py` | SQLAlchemy adapter of the technical port: resolves a ticker to its series and reads its OHLCV (per listing for end-of-day prices, per instrument for intraday). |
 | `cache/technical.py` | Redis adapter for technical result serialization and caching. |
 | `technical/errors.py` | Transport-independent business errors for invalid indicators, incompatible resolutions, and missing or insufficient data. |
-| `news/news_service.py` | Main news orchestrator: parallel fetch of the news providers, URL + title similarity deduplication (`difflib`), upsert `ON CONFLICT` in `news_articles`, Redis 30 min cache, language filter, global feed from DB. |
+| `news/news_service.py` | Main news orchestrator: listing and provider mappings of the ticker, parallel fetch of the news providers, quote pages found by a provider's search stored in `asset_mappings` for the listing, URL + title similarity deduplication (`difflib`), upsert `ON CONFLICT` in `news_articles`, Redis 30 min cache, language filter, global feed from DB. |
 | `news/providers/yfinance_news.py` | News via yfinance `Ticker.get_news(count=limit)` (native JSON, `content` shape with ISO `pubDate` → UTC datetime, old flat shape as fallback, `run_sync()`). |
 | `news/providers/google_finance_news.py` | Google Finance news: server-rendered cards of the quote page found by structure, exchange resolution (mapping, `.PA` → `EPA`, listing exchange, ISIN or bare US ticker through the search service), relative dates. |
-| `news/providers/zonebourse_news.py` | ZoneBourse news (FR): HTML BeautifulSoup, French dates, `fr` language. |
-| `news/providers/boursorama_news.py` | Boursorama news (FR): HTML BeautifulSoup, `<time datetime>` ISO, `fr` language. |
-| `news/providers/investing_news.py` | Investing.com news: browser-like headers, Cloudflare challenge page detection, `-news` slug. |
+| `news/providers/zonebourse_news.py` | ZoneBourse news (FR): share page from the mapping or the search of `ZoneBourseProvider`, `table#newsScreener` of `/actualite/`, UTC dates, `fr` language. |
+| `news/providers/boursorama_news.py` | Boursorama news (FR): symbol from the mapping of the listing or the search of `BoursoramaProvider`, `div.c-list-details-news` of `/cours/actualites/<symbol>/`, dates of Paris to UTC, `fr` language. |
+| `news/providers/investing_news.py` | Investing.com news: equity page from the `Investing` mapping or the search of `InvestingProvider`, browser-like headers, Cloudflare challenge page detection, `-news` slug, `en`/`fr` edition. |
 | `news/providers/marketwatch_news.py` | MarketWatch news: `countrycode` query param for EU tickers, `<time dateTime>`. |
 | `news/providers/msn_finance_news.py` | MSN Finance news: internal JSON endpoint + HTML fallback. |
 | `macro/__init__.py` | Macro package marker (the service is imported from `macro.fred_service`). |
@@ -567,6 +567,7 @@ Every file of `alembic/versions/` is listed here (`tests/test_docs_consistency.p
 | 028 | `028_esef_text_keys.py` | `esef_facts.taxonomy`, `concept` and `unit` become `text`: a company names the concepts and units of its extension as it wishes, and a catalogue of 3 000 European companies held names longer than 255 characters. The downgrade gives them back 255 characters. |
 | 029 | `029_single_primary_listing.py` | Data correction then guard: an instrument keeps a single primary listing, an active one before an inactive one, then the oldest (lowest `id`), and its other listings marked primary by the CSV importer are unmarked; the partial unique index `uq_asset_listings_one_primary` on `asset_listings (asset_id) WHERE is_primary` then refuses a second one. The downgrade drops the index and leaves the data alone. |
 | 030 | `030_statements_missing_lines.py` | `financial_statements` gains five nullable columns the ratios and scores need: `total_current_assets`, `total_current_liabilities`, `ppe_net` (net of depreciation, right-of-use assets included when the filing tags only that total), `accounts_payable` and `income_before_tax`. No row is rewritten; a bank or an insurer keeps no current assets nor liabilities (`NULL`). The downgrade drops the five columns. |
+| 031 | `031_single_asset_mapping.py` | Data correction then guard: an instrument keeps a single mapping of no listing (`asset_listing_id IS NULL`) per provider, one written by hand before the others, then an active one, then the oldest (lowest `id`), and the duplicates that concurrent news requests could store are deleted; the partial unique index `uq_asset_mappings_asset_provider` on `asset_mappings (asset_id, provider_name) WHERE asset_listing_id IS NULL` then refuses a second one. The downgrade drops the index and leaves the data alone. |
 
 ## Vigilance Points
 

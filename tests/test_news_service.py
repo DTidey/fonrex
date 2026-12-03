@@ -1048,22 +1048,131 @@ class TestNewsServiceListingMappings:
 # ── ZoneBourseNewsProvider ────────────────────────────────────────────────────
 
 
+ZB_SEARCH = "zonebourse.com/async/search/quick"
+ZB_LVMH = "https://www.zonebourse.com/cours/action/LVMH-4669/"
+ZB_AIRBUS = "https://www.zonebourse.com/cours/action/AIRBUS-SE-4637/"
+
+
+def _zb_search(page_href: str) -> httpx.Response:
+    row = (
+        f'<tr data-href="{page_href}"><td><i class="flag flag--16 flag__fr"></i></td>'
+        '<td><a>X <span class="txt-muted">EUR</span></a></td>'
+        '<td class="table-child--w80">MC</td></tr>'
+    )
+    return httpx.Response(200, json={"error": False, "data": f"<table>{row}</table>"})
+
+
 class TestZoneBourseNewsProvider:
     def _provider(self):
         from news.providers.zonebourse_news import ZoneBourseNewsProvider
 
         return ZoneBourseNewsProvider()
 
-    @pytest.mark.asyncio
-    async def test_parse_html_extracts_articles(self):
-        """HTML ZoneBourse → articles correctly extracted."""
-        p = self._provider()
-        with patch.object(p, "_get", new_callable=AsyncMock, return_value=SAMPLE_HTML_ZONEBOURSE):
-            items = await p.fetch(provider_url="https://www.zonebourse.com/cours/action/AIRBUS-123")
+    def _items(self, limit=20):
+        return self._provider()._parse(_gf_fixture("zonebourse_lvmh_news.html"), limit)
 
-        assert len(items) >= 1
-        assert any("airbus" in item.title.lower() for item in items)
-        assert all(item.language == "fr" for item in items)
+    def test_rows_of_the_news_screener_are_read(self):
+        items = self._items()
+
+        assert len(items) == 8
+        first = items[0]
+        assert (
+            first.title == "LVMH prépare la succession à la tête de sa marque phare Louis Vuitton"
+        )
+        assert first.url == (
+            "https://www.zonebourse.com/actualite-bourse/"
+            "lvmh-prepare-la-succession-a-la-tete-de-sa-marque-phare-louis-vuitton-ce7851dfda81f724"
+        )
+        assert first.published_at == datetime(2026, 12, 1, 10, 26, 14, tzinfo=timezone.utc)
+        assert first.source == "MT Newswires"
+        assert first.language == "fr" and first.provider == "zonebourse"
+
+    def test_publishers_and_non_breaking_spaces(self):
+        items = self._items()
+
+        assert [i.source for i in items] == [
+            "MT Newswires",
+            "AWP",
+            "Reuters",
+            "Zonebourse.com",
+            "Dow Jones",
+            "Zonebourse.com",
+            "Publicnow",
+            "Reuters",
+        ]
+        assert items[3].title == (
+            "LVMH : HSBC reste à conserver avec un objectif de cours réduit de 440 à 430 EUR."
+        )
+        assert items[4].published_at == datetime(2026, 11, 30, 17, 49, 14, tzinfo=timezone.utc)
+
+    def test_limit_is_applied(self):
+        assert len(self._items(limit=3)) == 3
+
+    def test_the_title_of_the_date_is_read_in_the_time_of_paris(self):
+        html = """
+        <table id="newsScreener"><tr>
+          <td><span class="js-date-relative" data-utc-date="soon" title="11:26:14 01/12/2026">4h</span></td>
+          <td class="w-100"><a href="/actualite-bourse/x-1">Un titre assez long</a></td>
+        </tr><tr>
+          <td><span data-utc-date="" title="10:00:00 01/07/2026">x</span></td>
+          <td class="w-100"><a href="/actualite-bourse/x-2">Un autre titre long</a></td>
+        </tr><tr>
+          <td><span data-utc-date="" title="99:00:00 41/07/2026">x</span></td>
+          <td class="w-100"><a href="/actualite-bourse/x-3">Un troisième titre</a></td>
+        </tr></table>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert items[0].published_at == datetime(2026, 12, 1, 10, 26, 14, tzinfo=timezone.utc)
+        assert items[1].published_at == datetime(2026, 7, 1, 8, 0, tzinfo=timezone.utc)
+        assert items[2].published_at is None
+        assert items[0].source == "ZoneBourse"
+
+    def test_rows_without_an_article_link_are_skipped(self):
+        html = """
+        <table id="newsScreener">
+          <tr><td>Pas de lien</td></tr>
+          <tr><td class="w-100"><a href="/actualite-bourse/x">Bref</a></td></tr>
+          <tr><td class="w-100"><a href="https://www.zonebourse.com/x">Un lien sans chemin</a></td></tr>
+        </table>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert [i.url for i in items] == ["https://www.zonebourse.com/x"]
+
+    def test_former_layouts_are_still_read(self):
+        items = self._provider()._parse(SAMPLE_HTML_ZONEBOURSE, 20)
+
+        assert len(items) == 1
+        assert "airbus" in items[0].title.lower()
+        assert items[0].source == "Reuters"
+
+    def test_former_layouts_without_date_or_with_a_source_span(self):
+        html = """
+        <div class="actu-item"><a href="https://www.zonebourse.com/a-1">Titre sans date ici</a></div>
+        <div class="actu-item"><a href="/a-2">Titre avec source</a>
+          <span class="source">il y a 3 min</span></div>
+        <div class="actu-item"><span>pas de lien</span></div>
+        <div class="actu-item"><a href="/a-3">Bref</a></div>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert [i.url for i in items] == [
+            "https://www.zonebourse.com/a-1",
+            "https://www.zonebourse.com/a-2",
+        ]
+        assert items[0].published_at is None
+        assert items[1].published_at is not None
+
+    @pytest.mark.parametrize(
+        "text", ["", "31/02/2026", "il y a 5 jours", "il y a 10 min", "30 février 2026", "xyz"]
+    )
+    def test_dates_that_are_relative_or_invalid(self, text):
+        result = self._provider()._parse_zonebourse_date(text)
+        if text.startswith("il y a"):
+            assert result is not None and result < datetime.now(tz=timezone.utc)
+        else:
+            assert result is None
 
     def test_parse_date_slash(self):
         """16/05/2026 → 2026-05-16"""
@@ -1101,57 +1210,571 @@ class TestZoneBourseNewsProvider:
         assert result.month == 5
         assert result.day == 15
 
-    @pytest.mark.asyncio
-    async def test_uses_shared_zonebourse_session_headers_and_parses_allnews_table(
-        self, monkeypatch
+    @pytest.mark.parametrize(
+        "provider_url",
+        [
+            ZB_LVMH,
+            "http://zonebourse.com/cours/action/LVMH-4669/",
+            "https://www.zonebourse.com/cours/action/LVMH-4669/actualites/",
+            "https://www.zonebourse.com/cours/action/LVMH-4669/cotations/437426",
+            "/cours/action/LVMH-4669",
+        ],
+    )
+    def test_a_mapping_gives_the_share_page(self, provider_url):
+        assert self._provider()._mapped_page(provider_url, None) == ZB_LVMH
+
+    @pytest.mark.parametrize(
+        "provider_url",
+        [
+            "http://169.254.169.254/cours/action/X-1/",
+            "https://www.zonebourse.com/recherche/?q=MC",
+            "https://www.zonebourse.com/cours/etf/ISHARES-CORE-MSCI-WORLD-U-37506791/",
+            "https://www.zonebourse.com:8443/cours/action/LVMH-4669/",
+        ],
+    )
+    def test_other_mappings_give_no_page(self, provider_url):
+        assert self._provider()._mapped_page(provider_url, None) is None
+
+    def test_a_mapping_ticker_is_a_page_slug(self):
+        provider = self._provider()
+
+        assert provider._mapped_page(None, "LVMH-4669") == ZB_LVMH
+        assert provider._mapped_page(None, "../x") is None
+        assert provider._mapped_page(None, "") is None
+
+    async def test_mapping_page_gives_one_request_with_the_session_headers(
+        self, fake_network, monkeypatch
     ):
         from financials.providers.ZoneBourse_provider import USER_AGENT_ENV_VAR
 
         monkeypatch.setenv(USER_AGENT_ENV_VAR, "ZoneBourseCustomUA/2.0")
-        html = """
-        <div id="allNews">
-          <table>
-            <tr>
-              <td><span data-utc-date="2026-10-29T16:35:14+00:00">19 min</span></td>
-              <td><a href="/actualite-bourse/tesla-article-123">Tesla publie ses résultats</a></td>
-              <td><span class="badge" title="Zonebourse.com"></span></td>
-            </tr>
-          </table>
-        </div>
-        """
-        p = self._provider()
-        with patch.object(p, "_get", new_callable=AsyncMock, return_value=html) as mock_get:
-            items = await p.fetch(
-                provider_url="https://www.zonebourse.com/cours/action/TESLA-INC-6344549/"
-            )
+        fake_network.get(ZB_LVMH + "actualite/", _gf_ok(_gf_fixture("zonebourse_lvmh_news.html")))
+        remembered = []
 
-        sent_headers = mock_get.call_args.kwargs["headers"]
-        assert sent_headers["User-Agent"] == "ZoneBourseCustomUA/2.0"
-        assert sent_headers["Sec-Fetch-Dest"] == "document"
-        assert sent_headers["Sec-Fetch-Mode"] == "navigate"
-        assert sent_headers["Sec-Fetch-Site"] == "none"
+        items = await self._provider().fetch(
+            ticker="MC.PA",
+            provider_url=ZB_LVMH,
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 8
+        assert fake_network.urls() == [ZB_LVMH + "actualite/"]
+        sent = fake_network.requests[0].headers
+        assert sent["User-Agent"] == "ZoneBourseCustomUA/2.0"
+        assert sent["Sec-Fetch-Site"] == "none"
         # A typed navigation carries no Referer.
-        assert "Referer" not in sent_headers
-        assert len(items) == 1
-        assert items[0].title == "Tesla publie ses résultats"
-        assert items[0].source == "Zonebourse.com"
-        assert items[0].published_at == datetime(2026, 10, 29, 16, 35, 14, tzinfo=timezone.utc)
+        assert "Referer" not in sent
+        assert remembered == []
 
-    @pytest.mark.asyncio
-    async def test_provider_url_outside_zonebourse_is_never_fetched(self):
-        p = self._provider()
-        with patch.object(p, "_get", new_callable=AsyncMock, return_value="") as mock_get:
-            items = await p.fetch(provider_url="http://169.254.169.254/cours/action/X-1/")
+    async def test_isin_is_searched_then_the_page_is_remembered(self, fake_network):
+        fake_network.post(ZB_SEARCH, _zb_search("/cours/action/LVMH-4669/cotations/437426"))
+        fake_network.get(ZB_LVMH + "actualite/", _gf_ok(_gf_fixture("zonebourse_lvmh_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA",
+            isin="FR0000121014",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 8
+        assert remembered == [(ZB_LVMH, "isin_search")]
+        assert fake_network.urls() == [
+            "https://www.zonebourse.com/async/search/quick",
+            ZB_LVMH + "actualite/",
+        ]
+        assert b"search=FR0000121014" in fake_network.requests[0].content
+
+    async def test_a_page_found_without_callback_is_read_all_the_same(self, fake_network):
+        fake_network.post(ZB_SEARCH, _zb_search("/cours/action/LVMH-4669/"))
+        fake_network.get(ZB_LVMH + "actualite/", _gf_ok(_gf_fixture("zonebourse_lvmh_news.html")))
+
+        assert len(await self._provider().fetch(isin="FR0000121014")) == 8
+
+    @pytest.mark.parametrize("answer", [httpx.Response(404, text=""), httpx.ConnectError("x")])
+    async def test_a_page_whose_news_tab_fails_is_not_remembered(self, fake_network, answer):
+        fake_network.post(ZB_SEARCH, _zb_search("/cours/action/LVMH-4669/"))
+        fake_network.get(ZB_LVMH + "actualite/", answer)
+        remembered = []
+
+        items = await self._provider().fetch(
+            isin="FR0000121014", remember_mapping=lambda *args: remembered.append(args)
+        )
+
+        assert items == [] and remembered == []
+
+    async def test_ticker_is_searched_without_isin(self, fake_network):
+        fake_network.post(ZB_SEARCH, _gf_ok(_gf_fixture("search/zonebourse_isin.json")))
+        fake_network.get(ZB_AIRBUS + "actualite/", _gf_ok(_gf_fixture("zonebourse_lvmh_news.html")))
+        remembered = []
+
+        await self._provider().fetch(
+            ticker="AIR.PA", remember_mapping=lambda *args: remembered.append(args)
+        )
+
+        assert remembered == [(ZB_AIRBUS, "ticker_search")]
+
+    async def test_an_etf_found_by_the_search_has_no_news_page(self, fake_network):
+        fake_network.post(
+            ZB_SEARCH,
+            httpx.Response(200, json={"error": False, "data": ""}),
+            _gf_ok(_gf_fixture("search/zonebourse_etf_isin.json")),
+        )
+        remembered = []
+
+        items = await self._provider().fetch(
+            isin="IE00B4L5Y983", remember_mapping=lambda *args: remembered.append(args)
+        )
+
+        assert items == [] and remembered == []
+        assert fake_network.calls("/cours/") == 0
+
+    async def test_nothing_found_makes_no_page_request(self, fake_network):
+        fake_network.post(ZB_SEARCH, httpx.Response(200, json={"error": False, "data": ""}))
+
+        assert await self._provider().fetch(ticker="ZZZZ", isin="FR0000000000") == []
+        assert fake_network.calls("/cours/") == 0
+        # The ISIN among the companies, then among every instrument, then the ticker.
+        assert fake_network.calls(ZB_SEARCH) == 3
+
+    async def test_a_url_of_another_host_is_never_requested(self, fake_network):
+        items = await self._provider().fetch(
+            provider_url="http://169.254.169.254/cours/action/X-1/"
+        )
 
         assert items == []
-        mock_get.assert_not_called()
+        assert fake_network.requests == []
 
-    def test_provider_url_on_zonebourse_is_read_in_https(self):
-        p = self._provider()
+    @pytest.mark.parametrize("answer", [httpx.Response(403, text=""), httpx.Response(404, text="")])
+    async def test_a_refused_page_gives_nothing(self, fake_network, answer):
+        fake_network.get(ZB_LVMH + "actualite/", answer)
 
-        url = p._build_url(None, "http://zonebourse.com/cours/action/AIRBUS-SE-4637/", None)
+        assert await self._provider().fetch(provider_url=ZB_LVMH) == []
 
-        assert url == "https://www.zonebourse.com/cours/action/AIRBUS-SE-4637/actualites/"
+    async def test_an_unreachable_page_gives_nothing(self, fake_network):
+        fake_network.get(ZB_LVMH + "actualite/", httpx.ConnectError("reset"))
+
+        assert await self._provider().fetch(provider_url=ZB_LVMH) == []
+
+
+# ── BoursoramaNewsProvider ────────────────────────────────────────────────────
+
+BO_SEARCH = "boursorama.com/recherche/ajax"
+BO_NEWS = "https://www.boursorama.com/cours/actualites/"
+
+
+class TestBoursoramaNewsProvider:
+    def _provider(self):
+        from news.providers.boursorama_news import BoursoramaNewsProvider
+
+        return BoursoramaNewsProvider()
+
+    def _items(self, limit=20):
+        return self._provider()._parse(_gf_fixture("boursorama_lvmh_news.html"), limit)
+
+    def test_items_of_the_news_list_are_read(self):
+        items = self._items()
+
+        assert [i.title for i in items] == [
+            "La Bourse de Paris dans le vert avant l'audition de Jensen Huang",
+            "LVMH remanie la direction de Louis Vuitton, dans un marché du luxe qui ralentit",
+            "LVMH : Damien Bertrand nommé directeur général de Louis Vuitton",
+            "LVMH nomme Yann Musquin DG de marque LVMH Fragrance Brands",
+        ]
+        assert items[0].url == (
+            "https://www.boursorama.com/bourse/actualites/"
+            "la-bourse-de-paris-dans-le-vert-avant-l-audition-de-jensen-huang-"
+            "f5ca249bb7cb760f98ff8293d17a81d4"
+        )
+        assert [i.source for i in items] == ["AFP", "AFP", "Zonebourse", "Reuters"]
+        assert all(i.language == "fr" and i.provider == "boursorama" for i in items)
+
+    def test_dates_are_read_in_the_time_of_paris(self):
+        items = self._items()
+
+        # Winter (UTC+1), then summer (UTC+2).
+        assert items[0].published_at == datetime(2026, 12, 1, 9, 10, tzinfo=timezone.utc)
+        assert items[2].published_at == datetime(2026, 11, 30, 17, 24, tzinfo=timezone.utc)
+        assert items[3].published_at == datetime(2026, 7, 23, 14, 8, tzinfo=timezone.utc)
+
+    def test_summary_without_the_read_more_link_and_lazy_picture(self):
+        items = self._items()
+
+        assert items[0].summary.startswith("La Bourse de Paris évolue en hausse mardi")
+        assert items[0].summary.endswith("Le CAC 40 prenait vers 09H50 ...")
+        assert "Lire la suite" not in items[0].summary
+        assert items[0].image_url == (
+            "https://www.boursorama.com/static/i/content/images/a/b/c/"
+            "abc91c03bd01645c9ceea4db0e6d89d6-235x140.jpg"
+        )
+        assert items[2].image_url is None
+
+    def test_limit_is_applied(self):
+        assert len(self._items(limit=2)) == 2
+
+    def test_items_with_partial_markup(self):
+        html = """
+        <ul>
+          <li class="c-list-details-news__line"><a href="/bourse/actualites/x">Pas de sujet</a></li>
+          <li class="c-list-details-news__line">
+            <a class="c-list-details-news__subject" href="/bourse/actualites/y" title="Bref"></a></li>
+          <li class="c-list-details-news__line">
+            <span class="c-source__time">31.02.2026</span>
+            <img class="c-list-details-news__image" src="/static/i/a.jpg">
+            <a class="c-list-details-news__subject" href="https://www.boursorama.com/z">Un titre long</a>
+            <p class="c-list-details-news__content"><a href="/z">Lire la suite</a></p></li>
+          <li class="c-list-details-news__line">
+            <span class="c-source__time">hier</span>
+            <img class="c-list-details-news__image" data-src="data:image/gif;base64,AAAA">
+            <a class="c-list-details-news__subject" href="/bourse/actualites/w">Un autre titre</a></li>
+          <li class="c-list-details-news__line">
+            <span class="c-source__time">02.12.2026</span>
+            <a class="c-list-details-news__subject" href="/bourse/actualites/v">Sans heure ici</a></li>
+        </ul>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert [i.title for i in items] == ["Un titre long", "Un autre titre", "Sans heure ici"]
+        assert items[0].published_at is None
+        assert items[0].summary is None
+        assert items[0].image_url == "https://www.boursorama.com/static/i/a.jpg"
+        assert items[0].source == "Boursorama"
+        assert items[1].published_at is not None and items[1].image_url is None
+        assert items[2].published_at == datetime(2026, 12, 1, 23, 0, tzinfo=timezone.utc)
+
+    def test_former_layouts_are_still_read(self):
+        items = self._provider()._parse(SAMPLE_HTML_BOURSORAMA, 20)
+
+        assert len(items) == 1
+        assert items[0].published_at == datetime(2026, 5, 16, 9, 30, tzinfo=timezone.utc)
+
+    def test_former_layouts_with_other_dates(self):
+        html = """
+        <div class="c-list-info-item"><span>pas de lien</span></div>
+        <div class="c-list-info-item"><a href="https://www.boursorama.com/a">Bref</a></div>
+        <div class="c-list-info-item"><a href="/a-1"><h3>Un titre sans date</h3></a>
+          <span class="summary">Résumé</span></div>
+        <div class="c-list-info-item"><a href="/a-2"><h3>Une date naive ISO</h3></a>
+          <time datetime="2026-05-16T09:30:00">x</time></div>
+        <div class="c-list-info-item"><a href="/a-3"><h3>Une date invalide</h3></a>
+          <time datetime="demain">15 mai 2026</time></div>
+        <div class="c-list-info-item"><a href="/a-4"><h3>Une date en texte</h3></a>
+          <time>il y a 2h</time></div>
+        """
+        items = self._provider()._parse(html, 20)
+
+        assert [i.url for i in items] == [
+            "https://www.boursorama.com/a-1",
+            "https://www.boursorama.com/a-2",
+            "https://www.boursorama.com/a-3",
+            "https://www.boursorama.com/a-4",
+        ]
+        assert items[0].published_at is None and items[0].summary == "Résumé"
+        assert items[1].published_at == datetime(2026, 5, 16, 9, 30, tzinfo=timezone.utc)
+        assert items[2].published_at == datetime(2026, 5, 15, tzinfo=timezone.utc)
+        assert items[3].published_at is not None
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("", None),
+            ("2026-05-16T09:30:00+00:00", datetime(2026, 5, 16, 9, 30, tzinfo=timezone.utc)),
+            ("16/05/2026", datetime(2026, 5, 16, tzinfo=timezone.utc)),
+            ("31/02/2026", None),
+            ("31 février 2026", None),
+            ("plus tard", None),
+        ],
+    )
+    def test_french_dates(self, text, expected):
+        assert self._provider()._parse_fr_date(text) == expected
+
+    @pytest.mark.parametrize("text", ["il y a 5 min", "hier"])
+    def test_relative_french_dates(self, text):
+        result = self._provider()._parse_fr_date(text)
+
+        assert result is not None and result < datetime.now(tz=timezone.utc)
+
+    @pytest.mark.parametrize(
+        ("provider_url", "provider_ticker", "symbol"),
+        [
+            ("https://www.boursorama.com/cours/1rPMC/", None, "1rPMC"),
+            ("https://www.boursorama.com/cours/actualites/1zMOH/", None, "1zMOH"),
+            (None, "1rPAIR", "1rPAIR"),
+            ("https://evil.example/cours/1rPMC/", "FF55-AIR", "FF55-AIR"),
+            (None, "../x", None),
+            (None, None, None),
+        ],
+    )
+    def test_the_symbol_of_a_mapping(self, provider_url, provider_ticker, symbol):
+        assert self._provider()._mapped_symbol(provider_url, provider_ticker) == symbol
+
+    async def test_mapping_page_gives_one_request(self, fake_network):
+        fake_network.get(BO_NEWS + "1rPMC/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA",
+            provider_url="https://www.boursorama.com/cours/1rPMC/",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 4
+        assert fake_network.urls() == [BO_NEWS + "1rPMC/"]
+        assert remembered == []
+
+    async def test_isin_and_place_are_searched_then_the_page_is_remembered(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1zMOH/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MOH.DE",
+            isin="FR0000121014",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 4
+        assert remembered == [("https://www.boursorama.com/cours/1zMOH/", "isin_search")]
+        assert fake_network.requests[0].headers["X-Requested-With"] == "XMLHttpRequest"
+
+    @pytest.mark.parametrize("answer", [httpx.Response(404, text=""), httpx.ConnectError("x")])
+    async def test_a_page_whose_news_tab_fails_is_not_remembered(self, fake_network, answer):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", answer)
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA",
+            isin="FR0000121014",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert items == [] and remembered == []
+
+    async def test_a_us_ticker_never_reads_the_page_of_another_place(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_ticker.html")))
+        fake_network.get(BO_NEWS + "AIR/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        remembered = []
+
+        await self._provider().fetch(
+            ticker="AIR", remember_mapping=lambda *args: remembered.append(args)
+        )
+
+        assert remembered == [("https://www.boursorama.com/cours/AIR/", "ticker_search")]
+        assert fake_network.calls(BO_NEWS) == 1
+
+    async def test_a_refused_mapping_url_falls_back_to_the_search(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+
+        items = await self._provider().fetch(
+            ticker="MC.PA", isin="FR0000121014", provider_url="https://evil.example/cours/X/"
+        )
+
+        assert len(items) == 4
+        assert not fake_network.urls("evil.example")
+
+    async def test_a_tracker_mapping_has_no_news(self, fake_network):
+        items = await self._provider().fetch(
+            ticker="IWDA.AS",
+            provider_url="https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/",
+        )
+
+        assert items == []
+        assert fake_network.requests == []
+
+    async def test_nothing_found_makes_no_news_request(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_ticker.html")))
+
+        assert await self._provider().fetch(ticker="ZZZ") == []
+        assert fake_network.calls(BO_NEWS) == 0
+
+    async def test_a_page_found_without_callback_is_read_all_the_same(self, fake_network):
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+
+        assert len(await self._provider().fetch(isin="FR0000121014")) == 4
+
+    @pytest.mark.parametrize("answer", [httpx.Response(404, text=""), httpx.ConnectError("reset")])
+    async def test_a_missing_or_unreachable_page_gives_nothing(self, fake_network, answer):
+        fake_network.get(BO_NEWS + "1rPMC/", answer)
+
+        assert await self._provider().fetch(provider_ticker="1rPMC") == []
+
+
+# ── InvestingComNewsProvider ──────────────────────────────────────────────────
+
+IN_INNER = "investing.com/search/service/SearchInnerPage"
+IN_V2 = "api.investing.com/api/search/v2/search"
+IN_PD = "endpoints.investing.com/pd-instruments/v1/instruments/search"
+IN_LVMH = "https://www.investing.com/equities/l.v.m.h."
+IN_AAPL_NEWS = "https://www.investing.com/equities/apple-computer-inc-news"
+
+
+def _in_search_misses_then(network, pd_fixture):
+    network.post(IN_INNER, httpx.Response(404, text=""))
+    network.get(IN_V2, httpx.Response(200, json={"quotes": []}))
+    network.get(IN_PD, _gf_ok(_gf_fixture(pd_fixture)))
+
+
+class TestInvestingComNewsProvider:
+    def _provider(self):
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        return InvestingComNewsProvider()
+
+    def test_articles_of_the_english_edition(self):
+        items = self._provider()._parse(_gf_fixture("investing_aapl_news.html"), 20, IN_AAPL_NEWS)
+
+        assert [i.source for i in items] == ["Investing.com"] * 3
+        assert items[0].title == (
+            "People Inc. stock rating reiterated by StoneX on Apple AI partnership"
+        )
+        assert items[0].published_at == datetime(2026, 12, 1, 14, 40, 57, tzinfo=timezone.utc)
+        assert items[2].published_at == datetime(2026, 11, 30, 15, 2, 3, tzinfo=timezone.utc)
+        assert items[1].summary.startswith("Investing.com — The Cyber Monday sale")
+        assert items[0].image_url == "https://content-media.investing.com/news/LYNXMPEB3M0XB_L.jpg"
+        assert all(i.language == "en" for i in items)
+
+    def test_articles_of_the_french_edition(self):
+        [item] = self._provider()._parse(
+            _gf_fixture("investing_lvmh_fr_news.html"),
+            20,
+            "https://fr.investing.com/equities/l.v.m.h.-news",
+        )
+
+        assert item.language == "fr"
+        assert item.source == "Investing.com"
+        assert item.url.startswith("https://fr.investing.com/news/stock-market-news/")
+
+    def test_a_relative_link_belongs_to_the_edition_read(self):
+        html = """
+        <article data-test="article-item">
+          <a data-test="article-title-link" href="/news/pro/un-article-123">Un article en français</a>
+        </article>
+        """
+        [item] = self._provider()._parse(html, 20, "https://fr.investing.com/equities/eads-news")
+
+        assert item.url == "https://fr.investing.com/news/pro/un-article-123"
+        assert item.language == "fr"
+
+    @pytest.mark.parametrize(
+        ("provider_url", "page"),
+        [
+            ("https://www.investing.com/equities/eads", "https://www.investing.com/equities/eads"),
+            (
+                "https://www.investing.com/equities/eads-news",
+                "https://www.investing.com/equities/eads",
+            ),
+            (
+                "https://fr.investing.com/equities/eads/ratios",
+                "https://fr.investing.com/equities/eads",
+            ),
+            ("https://www.investing.com/equities/l.v.m.h.?cid=29450", IN_LVMH),
+            ("https://evil.example/equities/eads", None),
+        ],
+    )
+    def test_the_equity_page_of_a_mapping(self, provider_url, page):
+        assert self._provider()._mapped_page(provider_url, None) == page
+
+    async def test_mapping_page_gives_one_request(self, fake_network):
+        fake_network.get(IN_AAPL_NEWS, _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="AAPL",
+            provider_url="https://www.investing.com/equities/apple-computer-inc",
+            remember_mapping=lambda *args: remembered.append(args),
+        )
+
+        assert len(items) == 3
+        assert fake_network.urls() == [IN_AAPL_NEWS]
+        assert remembered == []
+
+    async def test_isin_is_resolved_by_the_search_of_the_site(self, fake_network):
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA", isin="FR0000121014", remember_mapping=lambda *a: remembered.append(a)
+        )
+
+        assert len(items) == 3
+        assert remembered == [(IN_LVMH, "isin_search")]
+        assert fake_network.urls()[-1] == IN_LVMH + "-news"
+
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            httpx.Response(403, text="<title>Just a moment...</title>"),
+            httpx.Response(200, text="<title>Just a moment...</title>"),
+        ],
+        ids=["refused", "challenge"],
+    )
+    async def test_a_page_whose_news_are_refused_is_not_remembered(self, fake_network, answer):
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", answer)
+        remembered = []
+
+        items = await self._provider().fetch(
+            ticker="MC.PA", isin="FR0000121014", remember_mapping=lambda *a: remembered.append(a)
+        )
+
+        assert items == [] and remembered == []
+
+    async def test_nothing_found_makes_no_news_request(self, fake_network):
+        fake_network.post(IN_INNER, httpx.Response(200, json={"quotes": []}))
+        fake_network.get(IN_V2, httpx.Response(200, json={"quotes": []}))
+        fake_network.get(IN_PD, httpx.Response(200, json={"instruments": []}))
+
+        assert await self._provider().fetch(ticker="ZZZZ") == []
+        assert fake_network.calls("-news") == 0
+
+    async def test_a_page_found_without_callback_is_read_all_the_same(self, fake_network):
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", _gf_ok(_gf_fixture("investing_aapl_news.html")))
+
+        assert len(await self._provider().fetch(isin="FR0000121014")) == 3
+
+    @pytest.mark.parametrize(
+        ("answer", "attempts"),
+        [
+            # Cloudflare's refusal is answered at once, never retried.
+            (httpx.Response(403, text="<title>Just a moment...</title>"), 1),
+            (httpx.ConnectError("reset"), 3),
+        ],
+        ids=["cloudflare-403", "unreachable"],
+    )
+    async def test_a_refused_or_unreachable_page_gives_nothing(
+        self, fake_network, answer, attempts
+    ):
+        fake_network.get(IN_AAPL_NEWS, answer)
+
+        assert await self._provider().fetch(provider_ticker="apple-computer-inc") == []
+        assert fake_network.calls(IN_AAPL_NEWS) == attempts
+
+    def test_items_without_link_or_title_and_unreadable_dates(self):
+        html = """
+        <html lang="en-US"><body>
+        <article data-test="article-item"><span>No link</span></article>
+        <article data-test="article-item"><a href="/news/x">Bad</a></article>
+        <article data-test="article-item">
+          <a data-test="article-title-link" href="/news/y-1">A title long enough</a>
+          <time datetime="yesterday">Yesterday</time>
+        </article>
+        </body></html>
+        """
+        [item] = self._provider()._parse(html, 20)
+
+        assert item.url == "https://www.investing.com/news/y-1"
+        assert item.published_at is None and item.language == "en"
+
+    def test_a_mapping_ticker_with_a_path_is_refused(self):
+        assert self._provider()._mapped_page(None, "eads/../admin") is None
+        assert (
+            self._provider()._mapped_page(None, "eads") == "https://www.investing.com/equities/eads"
+        )
 
 
 # ── NewsService ───────────────────────────────────────────────────────────────
@@ -1505,3 +2128,598 @@ class TestNewsServiceLanguageFilter:
         result = await svc.get_news("AIR.PA", language="fr")
         for article in result.articles:
             assert article.language == "fr"
+
+
+# ── Provider mappings of a listing (asset_mappings) ───────────────────────────
+
+LVMH_ID = 3
+LVMH_PARIS = 30
+LVMH_XETRA = 31
+
+
+@pytest.fixture
+def lvmh_session():
+    """LVMH listed in Paris and on XETRA, in a synchronous SQLite session."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from models import Asset, AssetListing, Base
+
+    engine = create_engine(
+        "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine, expire_on_commit=False)()
+    session.add_all(
+        [
+            Asset(id=LVMH_ID, ticker="MC", name="LVMH", isin="FR0000121014", is_active=True),
+            AssetListing(
+                id=LVMH_PARIS,
+                asset_id=LVMH_ID,
+                ticker="MC",
+                exchange="PAR",
+                currency="EUR",
+                is_primary=True,
+                is_active=True,
+            ),
+            AssetListing(
+                id=LVMH_XETRA,
+                asset_id=LVMH_ID,
+                ticker="MOH",
+                exchange="GER",
+                currency="EUR",
+                is_primary=False,
+                is_active=True,
+            ),
+        ]
+    )
+    session.commit()
+    yield session
+    session.close()
+    engine.dispose()
+
+
+def _database(session):
+    """An AsyncSession stand-in running the statements on a synchronous SQLite session."""
+    database = MagicMock()
+    database.execute = AsyncMock(side_effect=session.execute)
+    database.commit = AsyncMock(side_effect=session.commit)
+    database.rollback = AsyncMock(side_effect=session.rollback)
+    database.add = session.add
+    return database
+
+
+def _add_mapping(session, provider_name, url, listing_id=None, source="isin_search", **extra):
+    from models import AssetMapping
+
+    row = AssetMapping(
+        asset_id=LVMH_ID,
+        asset_listing_id=listing_id,
+        provider_name=provider_name,
+        provider_url=url,
+        source=source,
+        is_active=extra.pop("is_active", True),
+        **extra,
+    )
+    session.add(row)
+    session.commit()
+    return row
+
+
+def _stored(session, provider_name):
+    from sqlalchemy import func, select
+
+    from models import AssetMapping
+
+    session.expire_all()
+    return (
+        session.execute(
+            select(AssetMapping)
+            .where(func.lower(AssetMapping.provider_name) == provider_name.lower())
+            .order_by(AssetMapping.id)
+        )
+        .scalars()
+        .all()
+    )
+
+
+class TestNewsPageReadByTheFundamentals:
+    """A page stored by /news is read by /fundamental for the listing asked."""
+
+    PAGE = "https://www.zonebourse.com/cours/action/ASTRAZENECA-PLC-4000930/"
+    HTML = (
+        "<html><body><h1>Cours AstraZeneca PLC</h1>"
+        '<div class="is__realtime-last"><span class="js-last">11 234,0</span>'
+        "<sup>GBP</sup></div>"
+        '<div class="grid py-5"><div class="c">Objectif de cours Moyen</div>'
+        '<div class="c-auto"><span class="last">12 500,00</span>GBP</div></div>'
+        "<table><tr><td>Chiffre d'affaires</td><td>45,8 Md</td></tr></table>"
+        "</body></html>"
+    )
+
+    async def test_a_sek_listing_does_not_get_the_figures_of_the_gbp_page(self, fake_network):
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        from financials.provider_runner import FinancialProviderRunner
+        from financials.providers.ZoneBourse_provider import ZoneBourseProvider
+        from models import Asset, AssetListing, AssetMapping, Base
+        from news.news_service import NewsService
+
+        engine = create_engine(
+            "sqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool
+        )
+        Base.metadata.create_all(engine)
+        session = sessionmaker(bind=engine, expire_on_commit=False)()
+        session.add_all(
+            [
+                Asset(id=7, ticker="AZN", name="AstraZeneca", isin="GB0009895292", is_active=True),
+                AssetListing(
+                    id=71,
+                    asset_id=7,
+                    ticker="AZN",
+                    exchange="STO",
+                    currency="SEK",
+                    is_primary=True,
+                    is_active=True,
+                ),
+            ]
+        )
+        session.commit()
+        try:
+            # /news/AZN.ST found the synthesis page of ZoneBourse and stored it.
+            await NewsService(db_session=_database(session))._remember_provider_mapping(
+                7, 71, "ZoneBourse", self.PAGE, "isin_search"
+            )
+            mapping = session.execute(select(AssetMapping)).scalars().one()
+            fake_network.get("zonebourse.com/cours/action/ASTRAZENECA-PLC-4000930/", _gf_ok(self.HTML))
+
+            # /fundamental/AZN.ST then reads that page through the runner.
+            runner = FinancialProviderRunner(
+                {"ZoneBourse": {"type": "async", "class": ZoneBourseProvider}}
+            )
+            results, raw_providers = await runner.run(
+                ticker="AZN.ST",
+                isin="GB0009895292",
+                provider_params=["ZoneBourse"],
+                asset_mappings={"zonebourse": mapping},
+            )
+        finally:
+            session.close()
+            engine.dispose()
+
+        figures = results["ZoneBourse"]
+        assert raw_providers["ZoneBourse"] == self.PAGE
+        assert figures.get("revenue")
+        assert "price" not in figures
+        assert "currency" not in figures
+        assert "target_price" not in figures
+
+
+class TestNewsServiceMappingScopes:
+    """Which mapping a listing reads, and from which scope, on the LVMH catalogue."""
+
+    async def _mappings(self, session, listing_id):
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=_database(session))
+        return await service._get_provider_mappings(LVMH_ID, listing_id)
+
+    async def test_the_mapping_of_the_listing_wins_over_the_one_of_no_listing(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(session, "Boursorama", "https://www.boursorama.com/cours/1zMOH/")
+        _add_mapping(session, "Boursorama", "https://www.boursorama.com/cours/1rPMC/", LVMH_PARIS)
+
+        mappings = await self._mappings(session, LVMH_PARIS)
+
+        assert mappings["boursorama"]["url"] == "https://www.boursorama.com/cours/1rPMC/"
+
+    async def test_each_mapping_tells_its_scope(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(session, "Boursorama", "https://www.boursorama.com/cours/1rPMC/", LVMH_PARIS)
+        _add_mapping(session, "ZoneBourse", "https://www.zonebourse.com/cours/action/LVMH-4669/")
+
+        paris = await self._mappings(session, LVMH_PARIS)
+        xetra = await self._mappings(session, LVMH_XETRA)
+
+        assert paris["boursorama"]["scope"] == "listing"
+        assert paris["zonebourse"]["scope"] == xetra["zonebourse"]["scope"] == "asset"
+        # The mapping of the Paris listing is only a fallback for Xetra.
+        assert xetra["boursorama"]["scope"] == "other"
+
+    async def test_without_listing_the_mapping_of_no_listing_wins(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session, "ZoneBourse", "https://www.zonebourse.com/cours/action/A-1/", LVMH_PARIS
+        )
+        _add_mapping(session, "ZoneBourse", "https://www.zonebourse.com/cours/action/B-2/")
+
+        mappings = await self._mappings(session, None)
+
+        assert mappings["zonebourse"]["url"] == "https://www.zonebourse.com/cours/action/B-2/"
+
+    async def test_an_inactive_mapping_is_not_read(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session,
+            "ZoneBourse",
+            "https://www.zonebourse.com/cours/action/A-1/",
+            LVMH_PARIS,
+            is_active=False,
+        )
+
+        assert await self._mappings(session, LVMH_PARIS) == {}
+
+
+class TestNewsServiceRemembersPages:
+    async def _remember(self, session, listing_id, url, source="isin_search", name="ZoneBourse"):
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=_database(session))
+        await service._remember_provider_mapping(LVMH_ID, listing_id, name, url, source)
+
+    async def test_a_page_found_is_stored_on_the_listing(self, lvmh_session):
+        session = lvmh_session
+
+        await self._remember(
+            session, LVMH_PARIS, "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.provider_name == "ZoneBourse"
+        assert row.asset_listing_id == LVMH_PARIS
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        assert row.source == "isin_search"
+        assert row.is_active and row.confidence_score == 1.0
+        assert row.last_verified_at is not None
+
+    async def test_a_page_found_again_updates_the_row_without_doubling_it(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session,
+            "zonebourse",
+            "https://www.zonebourse.com/cours/action/OLD-1/",
+            LVMH_PARIS,
+            is_active=False,
+            failure_count=4,
+        )
+
+        await self._remember(
+            session,
+            LVMH_PARIS,
+            "https://www.zonebourse.com/cours/action/LVMH-4669/",
+            "ticker_search",
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        assert row.source == "ticker_search"
+        assert row.is_active and row.failure_count == 0
+
+    async def test_each_listing_keeps_its_own_page(self, lvmh_session):
+        session = lvmh_session
+
+        await self._remember(
+            session, LVMH_PARIS, "https://www.boursorama.com/cours/1rPMC/", name="Boursorama"
+        )
+        await self._remember(
+            session, LVMH_XETRA, "https://www.boursorama.com/cours/1zMOH/", name="Boursorama"
+        )
+
+        rows = _stored(session, "Boursorama")
+        assert {(r.asset_listing_id, r.provider_url) for r in rows} == {
+            (LVMH_PARIS, "https://www.boursorama.com/cours/1rPMC/"),
+            (LVMH_XETRA, "https://www.boursorama.com/cours/1zMOH/"),
+        }
+
+    async def test_without_listing_one_row_of_no_listing_is_kept(self, lvmh_session):
+        session = lvmh_session
+
+        await self._remember(session, None, "https://www.zonebourse.com/cours/action/A-1/")
+        await self._remember(session, None, "https://www.zonebourse.com/cours/action/B-2/")
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.asset_listing_id is None
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/B-2/"
+
+    async def test_a_page_stored_meanwhile_by_another_request_is_updated(self, lvmh_session):
+        from news.news_service import NewsService
+
+        session = lvmh_session
+        database = _database(session)
+        lookups = 0
+
+        def execute(statement, *args, **kwargs):
+            # Another request stores its page right after this one found none.
+            nonlocal lookups
+            result = session.execute(statement, *args, **kwargs)
+            lookups += 1
+            if lookups == 1:
+                _add_mapping(session, "ZoneBourse", "https://www.zonebourse.com/cours/action/A-1/")
+            return result
+
+        database.execute = AsyncMock(side_effect=execute)
+        service = NewsService(db_session=database)
+
+        await service._remember_provider_mapping(
+            LVMH_ID, None, "ZoneBourse", "https://www.zonebourse.com/cours/action/B-2/", "isin_search"
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.asset_listing_id is None
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/B-2/"
+        assert lookups == 2
+
+    async def test_a_second_mapping_of_no_listing_is_refused(self, lvmh_session):
+        from sqlalchemy.exc import IntegrityError
+
+        _add_mapping(lvmh_session, "ZoneBourse", "https://www.zonebourse.com/cours/action/A-1/")
+        with pytest.raises(IntegrityError):
+            _add_mapping(lvmh_session, "ZoneBourse", "https://www.zonebourse.com/cours/action/B-2/")
+        lvmh_session.rollback()
+
+    async def test_a_mapping_written_by_hand_is_never_replaced(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(
+            session,
+            "ZoneBourse",
+            "https://www.zonebourse.com/cours/action/MANUAL-1/",
+            LVMH_PARIS,
+            source="manual",
+        )
+
+        await self._remember(
+            session, LVMH_PARIS, "https://www.zonebourse.com/cours/action/LVMH-4669/"
+        )
+
+        [row] = _stored(session, "ZoneBourse")
+        assert row.provider_url == "https://www.zonebourse.com/cours/action/MANUAL-1/"
+        assert row.source == "manual"
+
+    async def test_a_database_error_is_logged_and_rolled_back(self, caplog):
+        from sqlalchemy.exc import OperationalError
+
+        from news.news_service import NewsService
+
+        database = MagicMock()
+        database.execute = AsyncMock(side_effect=OperationalError("SELECT", {}, Exception("down")))
+        database.rollback = AsyncMock()
+        service = NewsService(db_session=database)
+
+        await service._remember_provider_mapping(
+            LVMH_ID,
+            LVMH_PARIS,
+            "ZoneBourse",
+            "https://www.zonebourse.com/cours/action/X-1/",
+            "isin_search",
+        )
+
+        database.rollback.assert_awaited_once()
+        assert "Could not store the ZoneBourse page" in caplog.text
+
+
+class _SearchingProvider:
+    """A news provider that finds its page by a search when no mapping gives it."""
+
+    name = "searching"
+    mapping_key = "searchsite"
+    mapping_provider_name = "SearchSite"
+
+    def __init__(self, scope: str = "company"):
+        self.mapping_scope = scope
+        self.calls = []
+
+    async def fetch(self, **kwargs):
+        self.calls.append(kwargs)
+        remember = kwargs.get("remember_mapping")
+        if not kwargs.get("provider_url") and remember:
+            remember("https://search.example/quote/MC", "isin_search")
+        return [
+            _make_raw_item(
+                title="Article of the page", url="https://search.example/a/1", provider=self.name
+            )
+        ]
+
+
+class TestNewsServiceStoresResolvedPages:
+    def _service(self, session, provider):
+        from news.news_service import NewsService
+
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [provider]
+        service._upsert_articles = AsyncMock(return_value=1)
+        return service
+
+    async def test_the_page_found_is_stored_then_read_without_a_new_search(self, lvmh_session):
+        session = lvmh_session
+        provider = _SearchingProvider()
+        service = self._service(session, provider)
+
+        await service.get_news("MC.PA")
+        [row] = _stored(session, "SearchSite")
+        await service.get_news("MC.PA", force_refresh=True)
+
+        assert row.asset_listing_id == LVMH_PARIS
+        assert row.provider_url == "https://search.example/quote/MC"
+        first, second = provider.calls
+        assert first["provider_url"] is None and first["isin"] == "FR0000121014"
+        assert second["provider_url"] == "https://search.example/quote/MC"
+        assert len(_stored(session, "SearchSite")) == 1
+
+    async def test_a_page_of_one_place_is_searched_for_another_listing(self, lvmh_session):
+        """Boursorama: the page of Paris (1rPMC) never gives the news of Xetra."""
+        session = lvmh_session
+        _add_mapping(session, "SearchSite", "https://search.example/quote/MC", LVMH_PARIS)
+        provider = _SearchingProvider(scope="listing")
+
+        await self._service(session, provider).get_news("MOH.DE")
+
+        assert provider.calls[0]["provider_url"] is None
+        rows = _stored(session, "SearchSite")
+        assert {r.asset_listing_id for r in rows} == {LVMH_PARIS, LVMH_XETRA}
+
+    async def test_a_company_page_of_another_listing_is_read_without_a_search(self, lvmh_session):
+        """ZoneBourse, Investing.com, Google Finance: a company has the same news everywhere."""
+        session = lvmh_session
+        _add_mapping(session, "SearchSite", "https://search.example/quote/MC", LVMH_PARIS)
+        provider = _SearchingProvider()
+
+        await self._service(session, provider).get_news("MOH.DE")
+
+        assert provider.calls[0]["provider_url"] == "https://search.example/quote/MC"
+        [row] = _stored(session, "SearchSite")
+        assert row.asset_listing_id == LVMH_PARIS
+
+    async def test_a_ticker_outside_the_catalogue_stores_nothing(self):
+        from news.news_service import NewsService
+
+        provider = _SearchingProvider()
+        service = NewsService(db_session=MagicMock(), redis_client=None)
+        service._providers = [provider]
+        service._resolve_asset = AsyncMock(return_value=None)
+        service._remember_provider_mapping = AsyncMock()
+
+        await service.get_news("ZZZZ")
+
+        assert "remember_mapping" not in provider.calls[0]
+        service._remember_provider_mapping.assert_not_awaited()
+
+    async def test_a_mapping_stored_under_the_provider_name_is_read_too(self, lvmh_session):
+        session = lvmh_session
+        _add_mapping(session, "searching", "https://search.example/quote/OLD", LVMH_PARIS)
+        provider = _SearchingProvider()
+
+        await self._service(session, provider).get_news("MC.PA")
+
+        assert provider.calls[0]["provider_url"] == "https://search.example/quote/OLD"
+
+
+class TestNewsServiceZoneBourseMapping:
+    async def test_the_share_page_is_searched_once_then_read_from_the_mapping(
+        self, fake_network, lvmh_session
+    ):
+        from news.news_service import NewsService
+        from news.providers.zonebourse_news import ZoneBourseNewsProvider
+
+        session = lvmh_session
+        fake_network.post(ZB_SEARCH, _zb_search("/cours/action/LVMH-4669/"))
+        fake_network.get(ZB_LVMH + "actualite/", _gf_ok(_gf_fixture("zonebourse_lvmh_news.html")))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [ZoneBourseNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        first = await service.get_news("MC.PA")
+        second = await service.get_news("MC.PA", force_refresh=True)
+
+        [row] = _stored(session, "ZoneBourse")
+        assert (row.provider_name, row.asset_listing_id) == ("ZoneBourse", LVMH_PARIS)
+        assert row.provider_url == ZB_LVMH and row.source == "isin_search"
+        assert first.count == second.count == 8
+        assert fake_network.calls(ZB_SEARCH) == 1
+        assert fake_network.calls("/actualite/") == 2
+
+
+class TestNewsServiceBoursoramaMapping:
+    async def test_each_listing_stores_and_reads_its_own_page(self, fake_network, lvmh_session):
+        from news.news_service import NewsService
+        from news.providers.boursorama_news import BoursoramaNewsProvider
+
+        session = lvmh_session
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS, _gf_ok(_gf_fixture("boursorama_lvmh_news.html")))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [BoursoramaNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        await service.get_news("MC.PA")
+        await service.get_news("MOH.DE")
+        await service.get_news("MC.PA", force_refresh=True)
+        await service.get_news("MOH.DE", force_refresh=True)
+
+        rows = _stored(session, "Boursorama")
+        assert {(r.asset_listing_id, r.provider_url) for r in rows} == {
+            (LVMH_PARIS, "https://www.boursorama.com/cours/1rPMC/"),
+            (LVMH_XETRA, "https://www.boursorama.com/cours/1zMOH/"),
+        }
+        assert fake_network.calls(BO_SEARCH) == 2
+        assert fake_network.urls(BO_NEWS) == [
+            BO_NEWS + "1rPMC/",
+            BO_NEWS + "1zMOH/",
+            BO_NEWS + "1rPMC/",
+            BO_NEWS + "1zMOH/",
+        ]
+
+
+class TestNewsServiceInvestingMapping:
+    async def test_the_investing_mapping_of_the_fundamentals_is_read(self, fake_network):
+        """The "Investing" mapping of /fundamental is the one of investing_com."""
+        from news.news_service import NewsService
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        fake_network.get(IN_AAPL_NEWS, _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        service = NewsService(db_session=MagicMock(), redis_client=None)
+        service._providers = [InvestingComNewsProvider()]
+        service._resolve_asset = AsyncMock(return_value=MagicMock(id=7, isin="US0378331005"))
+        service._resolve_listing = AsyncMock(return_value=(70, "NMS"))
+        service._get_provider_mappings = AsyncMock(
+            return_value={
+                "investing": {"url": "https://www.investing.com/equities/apple-computer-inc"}
+            }
+        )
+        service._upsert_articles = AsyncMock(return_value=0)
+        service._remember_provider_mapping = AsyncMock()
+
+        result = await service.get_news("AAPL")
+
+        assert result.count == 3 and result.providers == ["investing_com"]
+        assert fake_network.urls() == [IN_AAPL_NEWS]
+        service._remember_provider_mapping.assert_not_awaited()
+
+    async def test_the_page_found_is_stored_as_the_investing_mapping(
+        self, fake_network, lvmh_session
+    ):
+        from news.news_service import NewsService
+        from news.providers.investing_news import InvestingComNewsProvider
+
+        session = lvmh_session
+        _in_search_misses_then(fake_network, "search/investing_lvmh_isin.json")
+        fake_network.get(IN_LVMH + "-news", _gf_ok(_gf_fixture("investing_aapl_news.html")))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [InvestingComNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        await service.get_news("MC.PA")
+        await service.get_news("MC.PA", force_refresh=True)
+
+        [row] = _stored(session, "Investing")
+        assert (row.provider_name, row.asset_listing_id, row.provider_url) == (
+            "Investing",
+            LVMH_PARIS,
+            IN_LVMH,
+        )
+        assert fake_network.calls(IN_PD) == 1
+        assert fake_network.calls(IN_LVMH + "-news") == 2
+
+
+class TestNewsServiceRefusedPages:
+    async def test_a_refused_news_page_writes_no_mapping_and_is_searched_again(
+        self, fake_network, lvmh_session
+    ):
+        from news.news_service import NewsService
+        from news.providers.boursorama_news import BoursoramaNewsProvider
+
+        session = lvmh_session
+        fake_network.get(BO_SEARCH, _gf_ok(_gf_fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get(BO_NEWS + "1rPMC/", httpx.Response(500, text=""))
+        service = NewsService(db_session=_database(session), redis_client=None)
+        service._providers = [BoursoramaNewsProvider()]
+        service._upsert_articles = AsyncMock(return_value=0)
+
+        first = await service.get_news("MC.PA")
+        second = await service.get_news("MC.PA", force_refresh=True)
+
+        assert first.count == second.count == 0
+        assert _stored(session, "Boursorama") == []
+        assert fake_network.calls(BO_SEARCH) == 2

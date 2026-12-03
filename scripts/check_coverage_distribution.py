@@ -63,7 +63,7 @@ MODULE_THRESHOLDS = {
     "financials/providers/boe.py": 100.0,
     "financials/providers/Barrons_provider.py": 96.5,
     "financials/providers/BourseDirect_provider.py": 94.0,
-    "financials/providers/boursorama_provider.py": 83.0,
+    "financials/providers/boursorama_provider.py": 89.0,
     "financials/providers/cftc.py": 99.0,
     "financials/providers/esef.py": 99.0,
     "financials/providers/Fortuneo_provider.py": 87.0,
@@ -86,6 +86,9 @@ MODULE_THRESHOLDS = {
     "financials/providers/ZoneBourse_provider.py": 96.0,
     # News parsed from real quote pages, exchange resolution checked on a simulated network.
     "news/providers/google_finance_news.py": 95.0,
+    "news/providers/zonebourse_news.py": 95.0,
+    "news/providers/boursorama_news.py": 95.0,
+    "news/providers/investing_news.py": 95.0,
 }
 
 # Every module of these packages must appear in MODULE_THRESHOLDS.

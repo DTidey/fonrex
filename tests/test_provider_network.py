@@ -312,6 +312,7 @@ class TestZoneBourse:
         fake_network.post(
             self.SEARCH,
             ok_json({"error": False, "data": "<table></table>"}),
+            ok_json({"error": False, "data": "<table></table>"}),
             ok_json({"error": False, "data": search_rows}),
         )
         fake_network.get(
@@ -321,14 +322,52 @@ class TestZoneBourse:
 
         metrics = await ZoneBourseProvider().get_financials("SAN.MC", isin="ES0113900J37")
 
-        assert [r.content.decode() for r in fake_network.requests[:2]] == [
+        # An ISIN the companies do not hold is searched again among every instrument.
+        assert [r.content.decode() for r in fake_network.requests[:3]] == [
             "search=ES0113900J37&type=company",
+            "search=ES0113900J37&type=",
             "search=SAN&type=company",
         ]
         assert (
             metrics.provider_url
             == "https://www.zonebourse.com/cours/action/BANCO-SANTANDER-S-A-69308/"
         )
+
+    async def test_an_etf_is_found_by_its_isin_among_every_instrument(self, fake_network):
+        fake_network.post(
+            self.SEARCH,
+            ok_json({"error": False, "data": "<table></table>"}),
+            ok(fixture("search/zonebourse_etf_isin.json")),
+        )
+        provider = ZoneBourseProvider()
+
+        async with provider._session() as client:
+            found = await provider.resolve_page_url(client, isin="IE00B4L5Y983")
+            for_news = await provider.resolve_page_url(
+                client, isin="IE00B4L5Y983", equities_only=True
+            )
+
+        assert found == (
+            "https://www.zonebourse.com/cours/etf/ISHARES-CORE-MSCI-WORLD-U-37506791/",
+            "isin_search",
+        )
+        # ZoneBourse has no news tab for an ETF.
+        assert for_news == (None, None)
+        assert [r.content.decode() for r in fake_network.requests[:2]] == [
+            "search=IE00B4L5Y983&type=company",
+            "search=IE00B4L5Y983&type=",
+        ]
+
+    def test_only_share_and_etf_pages_are_taken_among_every_instrument(self):
+        rows = (
+            '<tr data-href="/cours/indice/CAC-40-4941/"></tr>'
+            '<tr data-href="/cours/etf/AMUNDI-CAC-40-1234/cotations/55/"></tr>'
+        )
+
+        assert ZoneBourseProvider._first_quote_page(f"<table>{rows}</table>") == (
+            "https://www.zonebourse.com/cours/etf/AMUNDI-CAC-40-1234/"
+        )
+        assert ZoneBourseProvider._first_quote_page(f"<table>{rows[:45]}</table>") is None
 
     @pytest.mark.parametrize(
         ("ticker", "expected_url"),
@@ -1975,6 +2014,7 @@ INVESTING_PAGE = """
 
 class TestInvesting:
     SEARCH_INNER = "investing.com/search/service/SearchInnerPage"
+    PD_SEARCH = "endpoints.investing.com/pd-instruments/v1/instruments/search"
     SEARCH = "api.investing.com/api/search/v2/search"
     PAGE = "https://www.investing.com/equities/apple-computer-inc"
 
@@ -2123,6 +2163,7 @@ class TestInvesting:
             ok_json(airbus_quotes),
         )
         fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok_json({"instruments": []}))
         fake_network.get(
             "https://www.investing.com/equities/eads",
             ok(
@@ -2250,12 +2291,93 @@ class TestInvesting:
         xetra_only = {"quotes": [self.AIRBUS_LISTINGS["quotes"][0]]}
         fake_network.post(self.SEARCH_INNER, ok_json(xetra_only), ok_json(self.AIRBUS_LISTINGS))
         fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok_json({"instruments": []}))
         fake_network.get("https://www.investing.com/equities/eads", ok(INVESTING_PAGE))
 
         metrics = await InvestingProvider().get_financials("AIR.PA", isin=AIRBUS_ISIN)
 
         assert metrics.provider_url == "https://www.investing.com/equities/eads"
         assert fake_network.calls(self.SEARCH_INNER) == 2
+
+    async def test_the_search_of_the_site_resolves_an_isin_and_its_place(self, fake_network):
+        fake_network.post(self.SEARCH_INNER, status(404))
+        fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok(fixture("search/investing_lvmh_isin.json")))
+        provider = InvestingProvider()
+
+        async with provider._session() as client:
+            paris = await provider.resolve_page_url(client, ticker="MC.PA", isin="FR0000121014")
+            xetra = await provider.resolve_page_url(client, ticker="MOH.DE", isin="FR0000121014")
+            alone = await provider.resolve_page_url(client, isin="FR0000121014")
+            elsewhere = await provider.resolve_page_url(client, ticker="MC.T", isin="FR0000121014")
+
+        page = "https://www.investing.com/equities/l.v.m.h."
+        assert paris == xetra == alone == (page, "isin_search")
+        assert elsewhere == (None, None)
+        pd_request = fake_network.requests[2]
+        assert pd_request.url.params["query"] == "FR0000121014"
+        assert pd_request.url.params["domain_id"] == "1"
+        assert pd_request.headers["Origin"] == "https://www.investing.com"
+
+    async def test_the_search_of_the_site_prefers_the_united_states_for_a_bare_ticker(
+        self, fake_network
+    ):
+        fake_network.post(self.SEARCH_INNER, ok_json({"quotes": []}))
+        fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok(fixture("search/investing_aapl_isin.json")))
+        provider = InvestingProvider()
+
+        async with provider._session() as client:
+            found = await provider.resolve_page_url(client, ticker="AAPL", isin="US0378331005")
+            by_ticker = await provider.resolve_page_url(client, ticker="https://x/y")
+
+        assert found == ("https://www.investing.com/equities/apple-computer-inc", "isin_search")
+        assert by_ticker == (None, None)
+
+    async def test_a_ticker_found_by_the_search_of_the_site(self, fake_network):
+        fake_network.post(self.SEARCH_INNER, ok_json({"quotes": []}))
+        fake_network.get(self.SEARCH, ok_json({"quotes": []}))
+        fake_network.get(self.PD_SEARCH, ok(fixture("search/investing_aapl_isin.json")))
+        provider = InvestingProvider()
+
+        async with provider._session() as client:
+            found = await provider.resolve_page_url(client, ticker="AAPL", isin="not-an-isin")
+
+        assert found == ("https://www.investing.com/equities/apple-computer-inc", "ticker_search")
+        assert fake_network.urls(self.PD_SEARCH)[0].endswith("query=AAPL&domain_id=1")
+
+    def test_cfds_and_other_instruments_of_the_search_of_the_site_are_left_out(self):
+        data = {
+            "instruments": [
+                {"link": "/equities/aapl-cfd", "symbol": "AAPL", "type": "Equities", "cfd": True},
+                {"link": "/etfs/spy", "symbol": "SPY", "type": "ETF", "cfd": False},
+                "not an instrument",
+                {
+                    "link": "/equities/apple-computer-inc",
+                    "symbol": "AAPL",
+                    "short_name": "Apple",
+                    "type": "Equities",
+                    "country": "United States",
+                    "exchange_short_name": "NASDAQ",
+                },
+            ]
+        }
+
+        quotes = InvestingProvider._pd_quotes(data)["quotes"]
+
+        assert quotes == [
+            {
+                "link": "/equities/apple-computer-inc",
+                "symbol": "AAPL",
+                "name": "Apple",
+                "exchange": "NASDAQ",
+                "flag": "united_states",
+                "pair_type": "equities",
+                "type": "Equities",
+                "isin": None,
+            }
+        ]
+        assert InvestingProvider._pd_quotes(["not", "a", "dict"]) == {"quotes": []}
 
     async def test_page_showing_another_isin_gives_none(self, fake_network):
         fake_network.post(self.SEARCH_INNER, ok_json(INVESTING_QUOTES))
@@ -2360,6 +2482,7 @@ class TestInvesting:
     async def test_unusable_search_gives_none(self, fake_network, search_response):
         fake_network.post(self.SEARCH_INNER, search_response)
         fake_network.get(self.SEARCH, search_response)
+        fake_network.get(self.PD_SEARCH, search_response)
 
         assert await InvestingProvider().get_financials("AAPL") is None
 
@@ -3388,6 +3511,186 @@ class TestDowJonesSharedPolicy:
         assert found[0] == "AAPL"
         assert fallback[0] == "ZZZZ"
         assert fallback[1].upper() == "US"
+
+
+class TestBoursoramaResolution:
+    SEARCH = TestBoursorama.SEARCH
+
+    @staticmethod
+    def _select(fixture_name, query, ticker=None, equities_only=False):
+        return BoursoramaProvider.select_url(
+            fixture(f"search/{fixture_name}"), query, ticker=ticker, equities_only=equities_only
+        )
+
+    @pytest.mark.parametrize(
+        ("query", "page"),
+        [
+            ("AIR.PA", "https://www.boursorama.com/cours/1rPAIR/"),
+            ("AIR", "https://www.boursorama.com/cours/AIR/"),
+            ("AIR.DE", "https://www.boursorama.com/cours/1zAIR/"),
+            ("AIR.MC", "https://www.boursorama.com/cours/FF55-AIR/"),
+            ("AIR.V", "https://www.boursorama.com/cours/3vAIR/"),
+            ("AIR.SW", None),
+            # A place Boursorama is not mapped for: nothing is guessed there.
+            ("AIR.T", None),
+            ("AI.PA", "https://www.boursorama.com/cours/1rPAI/"),
+            ("ZZZ", None),
+        ],
+    )
+    def test_a_ticker_is_matched_on_its_symbol_and_place(self, query, page):
+        assert self._select("boursorama_ticker.html", query) == page
+
+    @pytest.mark.parametrize(
+        ("ticker", "page"),
+        [
+            ("MC.PA", "https://www.boursorama.com/cours/1rPMC/"),
+            ("MOH.DE", "https://www.boursorama.com/cours/1zMOH/"),
+            ("MC.SW", "https://www.boursorama.com/cours/2aMC/"),
+            # The London listing of a foreign share is labelled "LSE Intl".
+            ("0HAU.L", "https://www.boursorama.com/cours/2u0HAU.LQ/"),
+            ("MC", "https://www.boursorama.com/cours/1rPMC/"),
+            (None, "https://www.boursorama.com/cours/1rPMC/"),
+            ("MC.MI", None),
+        ],
+    )
+    def test_the_ticker_chooses_the_listing_of_an_isin(self, ticker, page):
+        assert self._select("boursorama_lvmh_isin.html", "FR0000121014", ticker) == page
+
+    def test_a_bare_ticker_prefers_a_united_states_listing_of_an_isin(self):
+        html = (
+            '<a class="search__list-link" href="/cours/1zAPC/"><span class="u-color-neutral">'
+            'Action</span><span class="u-color-neutral">APC</span>'
+            '<span class="search__item-content">XETRA</span></a>'
+            '<a class="search__list-link" href="/cours/AAPL/"><span class="u-color-neutral">'
+            'Action</span><span class="u-color-neutral">AAPL</span>'
+            '<span class="search__item-content">NASDAQ</span></a>'
+        )
+        page = BoursoramaProvider.select_url(html, "US0378331005", ticker="AAPL")
+
+        assert page == "https://www.boursorama.com/cours/AAPL/"
+
+    def test_derivatives_indices_and_news_are_never_taken(self):
+        html = fixture("search/boursorama_ticker.html")
+        pages = [row["url"] for row in BoursoramaProvider._search_rows(html, equities_only=False)]
+
+        assert pages == [
+            "https://www.boursorama.com/cours/1rPALAIR/",
+            "https://www.boursorama.com/cours/1rPAIR/",
+            "https://www.boursorama.com/cours/AIR/",
+            "https://www.boursorama.com/cours/1rPAI/",
+            "https://www.boursorama.com/cours/FF55-AIR/",
+            "https://www.boursorama.com/cours/1zAIR/",
+            "https://www.boursorama.com/cours/3vAIR/",
+        ]
+
+    def test_a_tracker_is_a_page_but_not_for_the_news(self):
+        html = (
+            '<a class="search__list-link" href="/bourse/trackers/cours/1rAIWDA/"></a>'
+            '<a class="search__list-link" href="/bourse/trackers/cours/1rAIWDA/"></a>'
+        )
+
+        assert BoursoramaProvider.select_url(html, "IE00B4L5Y983") == (
+            "https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/"
+        )
+        assert BoursoramaProvider.select_url(html, "IE00B4L5Y983", equities_only=True) is None
+
+    @pytest.mark.parametrize(
+        ("value", "page"),
+        [
+            ("https://www.boursorama.com/cours/1rPMC/", "https://www.boursorama.com/cours/1rPMC/"),
+            ("http://boursorama.com/cours/1rPMC", "https://www.boursorama.com/cours/1rPMC/"),
+            ("/cours/actualites/1rPMC/", "https://www.boursorama.com/cours/1rPMC/"),
+            (
+                "https://www.boursorama.com/cours/2u0HAU.LQ/",
+                "https://www.boursorama.com/cours/2u0HAU.LQ/",
+            ),
+            (
+                "https://www.boursorama.com/cours/FF55-AIR/?x=1",
+                "https://www.boursorama.com/cours/FF55-AIR/",
+            ),
+            ("https://www.boursorama.com/cours/actualites/", None),
+            ("https://www.boursorama.com/cours/inconnu/1rPMC/", None),
+            ("https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/", None),
+            ("https://www.boursorama.com/bourse/produits-de-bourse/cours/3rPDE000DC5S6P4", None),
+            ("https://www.boursorama.com/bourse/actualites/lvmh-abc/", None),
+            ("https://evil.example/cours/1rPMC/", None),
+            ("https://www.boursorama.com:8443/cours/1rPMC/", None),
+            ("https://user@www.boursorama.com/cours/1rPMC/", None),
+            ("https://www.boursorama.com:x/cours/1rPMC/", None),
+            ("//www.boursorama.com/cours/1rPMC/", None),
+            ("1rPMC", None),
+            (None, None),
+        ],
+    )
+    def test_only_share_pages_of_boursorama_are_followed(self, value, page):
+        assert BoursoramaProvider.direct_url(value) == page
+
+    def test_a_tracker_page_is_followed_for_the_figures(self):
+        assert (
+            BoursoramaProvider.direct_url(
+                "https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/", allow_trackers=True
+            )
+            == "https://www.boursorama.com/bourse/trackers/cours/1rAIWDA/"
+        )
+
+    async def test_the_isin_and_the_place_of_the_ticker_choose_the_page(self, fake_network):
+        fake_network.get(self.SEARCH, ok(fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get("boursorama.com/cours/1zMOH/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials("MOH.DE", isin="FR0000121014")
+
+        assert metrics.provider_url == "https://www.boursorama.com/cours/1zMOH/"
+        assert fake_network.urls()[0] == (
+            "https://www.boursorama.com/recherche/ajax?query=FR0000121014&searchId="
+        )
+        assert fake_network.requests[0].headers["X-Requested-With"] == "XMLHttpRequest"
+
+    async def test_a_ticker_is_searched_without_its_suffix(self, fake_network):
+        fake_network.get(self.SEARCH, ok(fixture("search/boursorama_ticker.html")))
+        fake_network.get("boursorama.com/cours/1rPAIR/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials("AIR.PA")
+
+        assert metrics.provider_url == "https://www.boursorama.com/cours/1rPAIR/"
+        assert fake_network.urls()[0] == (
+            "https://www.boursorama.com/recherche/ajax?query=AIR&searchId="
+        )
+
+    async def test_a_listing_of_the_isin_not_found_falls_back_to_the_ticker(self, fake_network):
+        fake_network.get("query=FR0000121014", ok(fixture("search/boursorama_lvmh_isin.html")))
+        fake_network.get("query=MC&", ok("<ul></ul>"))
+
+        assert await BoursoramaProvider().get_financials("MC.MI", isin="FR0000121014") is None
+        assert fake_network.calls(self.SEARCH) == 2
+
+    async def test_a_page_url_is_read_without_a_search(self, fake_network):
+        fake_network.get("boursorama.com/cours/1rPAIR/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials(
+            "https://www.boursorama.com/cours/actualites/1rPAIR/"
+        )
+
+        assert metrics.pe_ratio == pytest.approx(31.27)
+        assert fake_network.calls(self.SEARCH) == 0
+
+    async def test_a_mapping_url_is_read_without_a_search(self, fake_network):
+        fake_network.get("boursorama.com/cours/1rPAIR/", ok(fixture("boursorama_air.html")))
+
+        metrics = await BoursoramaProvider().get_financials(
+            "AIR.PA", provider_url="https://www.boursorama.com/cours/1rPAIR/"
+        )
+
+        assert metrics.provider_url == "https://www.boursorama.com/cours/1rPAIR/"
+        assert fake_network.calls(self.SEARCH) == 0
+
+    async def test_a_refused_url_is_never_searched_nor_read(self, fake_network):
+        assert await BoursoramaProvider().get_financials("https://evil.example/cours/X/") is None
+        assert fake_network.requests == []
+
+    def test_the_runner_can_pass_the_isin(self):
+        from financials.provider_runner import FinancialProviderRunner
+
+        assert FinancialProviderRunner._accepts_isin(BoursoramaProvider().get_financials)
 
 
 class TestBoursoramaFailures:
