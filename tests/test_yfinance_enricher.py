@@ -9,6 +9,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
+import httpx
 import numpy as np
 import pandas as pd
 from sqlalchemy import create_engine
@@ -1312,6 +1313,17 @@ class TestEnrich(_DatabaseTestCase):
         _make_test_asset(session)
         session.close()
         self.enricher = YFinanceEnricher(self.db_service)
+        # The quarter backfill asks stockanalysis.com. These tests are about the Yahoo steps, and
+        # a test never talks to a real source (AGENTS.md rule 10): the step is stubbed here and
+        # has its own tests in tests/test_stockanalysis_quarters.py.
+        self._quarters = patch("financials.enrichment.yfinance_enricher.backfill_quarters")
+        self.backfill = self._quarters.start()
+        self.addCleanup(self._quarters.stop)
+
+        async def no_quarters(*args, **kwargs):
+            return 0
+
+        self.backfill.side_effect = no_quarters
 
     @patch("financials.enrichment.yfinance_enricher.yf.Ticker")
     def test_enrich_full(self, mock_yf_ticker_class):
@@ -1325,6 +1337,61 @@ class TestEnrich(_DatabaseTestCase):
         self.assertTrue(result["earnings"])
         self.assertTrue(result["ratings"])
         self.assertEqual(len(result["errors"]), 0)
+
+    def test_the_quarter_backfill_runs_once_the_statements_are_stored(self):
+        with patch(
+            "financials.enrichment.yfinance_enricher.yf.Ticker", return_value=_make_mock_ticker()
+        ):
+            asyncio.run(self.enricher.enrich(1, "AIR.PA"))
+
+        self.assertEqual(self.backfill.call_count, 1)
+        self.assertEqual(self.backfill.call_args.args[1:], (1, "AIR.PA"))
+
+    def test_the_quarter_backfill_is_skipped_when_the_statements_failed(self):
+        # A failed statement load leaves nothing to complete; the backfill would only add a
+        # second error to the summary.
+        def failing_fetch_statements(asset_id, t, info):
+            raise RuntimeError("Simulated statement failure")
+
+        self.enricher._fetch_statements = failing_fetch_statements
+        with patch(
+            "financials.enrichment.yfinance_enricher.yf.Ticker", return_value=_make_mock_ticker()
+        ):
+            result = asyncio.run(self.enricher.enrich(1, "AIR.PA"))
+
+        self.assertFalse(result["statements"])
+        self.assertEqual(self.backfill.call_count, 0)
+
+    def test_a_failing_quarter_backfill_is_reported_and_the_rest_stands(self):
+        # The Yahoo steps succeeded; a source that cannot be reached must not turn the whole
+        # enrichment into an exception - /fundamental/deep awaits enrich() and has to serve the
+        # Yahoo data anyway. The answer is None, not 0: "nothing to add" is a result, "could not
+        # ask" is not, and False == 0 would hide the difference.
+        async def failing(*args, **kwargs):
+            raise httpx.ConnectError("stockanalysis is unreachable")
+
+        self.backfill.side_effect = failing
+        with patch(
+            "financials.enrichment.yfinance_enricher.yf.Ticker", return_value=_make_mock_ticker()
+        ):
+            result = asyncio.run(self.enricher.enrich(1, "AIR.PA"))
+
+        self.assertIsNone(result["quarters"])
+        self.assertTrue(result["statements"])
+        self.assertIn("quarters: stockanalysis is unreachable", result["errors"])
+
+    def test_a_programming_error_in_the_backfill_is_not_swallowed(self):
+        # Only the failures of the source itself are caught: an AttributeError there is a bug,
+        # and a summary that reports it as "no quarters" would keep the bug out of sight.
+        async def broken(*args, **kwargs):
+            raise ValueError("a column that does not exist")
+
+        self.backfill.side_effect = broken
+        with patch(
+            "financials.enrichment.yfinance_enricher.yf.Ticker", return_value=_make_mock_ticker()
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(self.enricher.enrich(1, "AIR.PA"))
 
     @patch("financials.enrichment.yfinance_enricher.yf.Ticker")
     def test_enrich_partial_failure(self, mock_yf_ticker_class):

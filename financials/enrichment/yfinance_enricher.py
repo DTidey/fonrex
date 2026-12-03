@@ -12,15 +12,19 @@ import logging
 import math
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import httpx
 import numpy as np
 import pandas as pd
 import yfinance as yf
+from sqlalchemy.exc import SQLAlchemyError
 
 from concurrency import run_sync
 from database.assets import ProfileMetadataRefused
 from database.isin import clean_yahoo_isin
+from financials.enrichment.statement_store import upsert_rows
+from financials.enrichment.stockanalysis_quarters import backfill as backfill_quarters
 
 if TYPE_CHECKING:
     from database.service import DatabaseService
@@ -282,7 +286,7 @@ class YFinanceEnricher:
         skipped.update(
             {name: str(r) for name, r in outcomes.items() if isinstance(r, _StepSkipped)}
         )
-        summary = {
+        summary: dict[str, Any] = {
             name: name in outcomes and not isinstance(outcomes[name], Exception) for name in steps
         }
         summary["errors"] = [
@@ -300,6 +304,24 @@ class YFinanceEnricher:
                 summary["errors"].append(str(e))
         else:
             summary["solvency"] = False
+
+        # The quarters Yahoo does not keep. It reads the table the step above wrote, so it
+        # runs after it and never in the gather: a count is only trustworthy once the
+        # statements are in. It adds periods, it never replaces one.
+        #
+        # Only the failures that belong to the source are caught: a database that refuses the
+        # connection or a transport that dies must not stop the Yahoo data from being served,
+        # and everything else is a programming error, which belongs in the log as one. A
+        # failure is reported as None, not as 0: "nothing to add" and "could not ask" are two
+        # different answers, and ``False == 0`` would hide the difference.
+        if summary["statements"]:
+            try:
+                summary["quarters"] = await backfill_quarters(self.db_service, asset_id, ticker)
+            except (SQLAlchemyError, httpx.HTTPError) as e:
+                summary["quarters"] = None
+                summary["errors"].append(f"quarters: {e}")
+        else:
+            summary["quarters"] = 0
 
         if summary["errors"]:
             logger.warning(
@@ -578,116 +600,69 @@ class YFinanceEnricher:
         mapping: dict,
         currency: str | None = None,
     ) -> int:
-        """Upsert the periods of a statement DataFrame; return how many were stored.
+        """Read the periods of a statement DataFrame and hand the rows to the store.
 
         A refresh never turns a stored figure into NULL: Yahoo often leaves a line of a
         period empty (its oldest quarter is frequently an almost empty column), so only
-        the lines that have a value are written. The one deliberate clearing is
-        ``short_term_investments`` when the cash comes from the line that already holds
-        them. On update, the investments are only written when the same fetch also gives
-        a cash line, or when no cash is stored yet: investments fetched without a cash
-        line are never added to a stored cash that may already hold them. A period with
-        nothing to write is skipped: no row is created or updated, and it is not counted.
+        the figures that have a value are handed over and the store writes exactly those.
+        The one deliberate clearing is ``short_term_investments`` when the cash comes from
+        the line that already holds them; the store applies that rule, because whether the
+        stored cash holds the investments depends on the row already there.
+
+        The write itself lives in ``statement_store.upsert_rows``: the stockanalysis
+        backfill fills the same table, and both must agree on what a row is.
         """
-        from models import FinancialStatement
+        rows = []
+        # The DataFrame columns are the period end dates
+        for period_date in df.columns:
+            period_end = _safe_date(period_date)
+            if not period_end:
+                continue
 
-        session = self.db_service.get_session()
-        count = 0
-        try:
-            # The DataFrame columns are the period end dates
-            for period_date in df.columns:
-                period_end = _safe_date(period_date)
-                if not period_end:
+            # The figures Yahoo gives for this period, first line that has a value
+            # (e.g. cash_and_equivalents with its fallback). A line left empty is
+            # absent, so that it never replaces a stored figure.
+            figures: dict[str, Decimal | int | None] = {}
+            column_data = df[period_date]
+            for yf_key, model_col in mapping.items():
+                if model_col in figures:
                     continue
-
-                # The figures Yahoo gives for this period, first line that has a value
-                # (e.g. cash_and_equivalents with its fallback). A line left empty is
-                # absent, so that it never replaces a stored figure.
-                figures: dict[str, Decimal | int | None] = {}
-                column_data = df[period_date]
-                for yf_key, model_col in mapping.items():
-                    if model_col in figures:
-                        continue
-                    val = _to_decimal(column_data.get(yf_key))
-                    if val is None:
-                        continue
-                    if model_col in _WHOLE_NUMBER_COLUMNS:
-                        # Share counts are stored in integer columns.
-                        val = int(val)
-                    figures[model_col] = val
-
-                if not figures:
-                    # An empty period: nothing to store, nothing to count.
+                val = _to_decimal(column_data.get(yf_key))
+                if val is None:
                     continue
+                if model_col in _WHOLE_NUMBER_COLUMNS:
+                    # Share counts are stored in integer columns.
+                    val = int(val)
+                figures[model_col] = val
 
-                if (
-                    statement_type == "balance"
-                    and _to_decimal(column_data.get("Cash And Cash Equivalents")) is None
-                    and _to_decimal(column_data.get(self.CASH_WITH_INVESTMENTS)) is not None
-                ):
-                    # Deliberate clearing, on insert and on update: the cash already
-                    # holds the investments, a ratio adding both would count them twice.
-                    figures["short_term_investments"] = None
+            if not figures:
+                # An empty period: nothing to store, nothing to count.
+                continue
 
-                # Upsert
-                existing = (
-                    session.query(FinancialStatement)
-                    .filter_by(
-                        asset_id=asset_id,
-                        statement_type=statement_type,
-                        period_type=period_type,
-                        period_end=period_end,
-                    )
-                    .first()
-                )
+            if (
+                statement_type == "balance"
+                and _to_decimal(column_data.get("Cash And Cash Equivalents")) is None
+                and _to_decimal(column_data.get(self.CASH_WITH_INVESTMENTS)) is not None
+            ):
+                # Deliberate clearing, on insert and on update: the cash already holds
+                # the investments, a ratio adding both would count them twice.
+                figures["short_term_investments"] = None
 
-                if (
-                    existing is not None
-                    and statement_type == "balance"
-                    and "cash_and_equivalents" not in figures
-                    and existing.cash_and_equivalents is not None
-                ):
-                    # Whether the stored cash holds the investments depends on the line
-                    # it came from, which is not stored. A fetch without any cash line
-                    # leaves the stored investments as they are, so that its investments
-                    # are never added to a cash that may already hold them. With no cash
-                    # stored, the investments are written as on insert.
-                    figures.pop("short_term_investments", None)
-                    if not figures:
-                        continue
+            row: dict[str, object] = {
+                "asset_id": asset_id,
+                "statement_type": statement_type,
+                "period_type": period_type,
+                "period_end": period_end,
+                **figures,
+                "fetched_at": datetime.now(timezone.utc),
+            }
+            if currency is not None:
+                # Currency of the figures (Yahoo's financialCurrency); a fetch where it is
+                # unknown keeps the stored one.
+                row["currency"] = currency
+            rows.append(row)
 
-                values = {
-                    **figures,
-                    "fetched_at": datetime.now(timezone.utc),
-                }
-                if currency is not None:
-                    # Currency of the figures (Yahoo's financialCurrency); a fetch where
-                    # it is unknown keeps the stored one.
-                    values["currency"] = currency
-
-                if existing:
-                    for key, value in values.items():
-                        setattr(existing, key, value)
-                else:
-                    obj = FinancialStatement(
-                        asset_id=asset_id,
-                        statement_type=statement_type,
-                        period_type=period_type,
-                        period_end=period_end,
-                        **values,
-                    )
-                    session.add(obj)
-
-                count += 1
-
-            session.commit()
-        except Exception:
-            session.rollback()
-            raise
-        finally:
-            session.close()
-
-        return count
+        return upsert_rows(self.db_service, rows)
 
     # ------------------------------------------------------------------
     # Earnings History

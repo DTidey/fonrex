@@ -49,6 +49,11 @@ MODULE_THRESHOLDS = {
     "macro/risk_free_rates.py": 100.0,
     # Latest 10-year rate of a currency for the DCF: the areas and freshness rules, every branch.
     "macro/long_rates.py": 100.0,
+    # The quarterly income statement page: the URL, the parser, its guards, the refusal.
+    "financials/providers/stockanalysis.py": 95.0,
+    # The database side of that reader: the backfill, its cooldown, the insert-only store.
+    "financials/enrichment/stockanalysis_quarters.py": 95.0,
+    "financials/enrichment/statement_store.py": 95.0,
     # Cross-cutting helpers: settings read from the environment, usage log.
     "settings.py": 95.0,
     "usage_recorder.py": 95.0,
