@@ -240,6 +240,23 @@ def _raw_trend_items(t) -> list[dict]:
     return [item for item in module["trend"] if isinstance(item, dict)]
 
 
+_ESTIMATE_COLUMNS = ("numberOfAnalysts", "avg", "low", "high", "growth")
+
+
+def _holds_estimates(frame) -> bool:
+    """Whether a yfinance estimate table holds any estimate column.
+
+    yfinance builds one row per period even when Yahoo's estimate dicts are empty: the
+    table then has the period labels as its index but no column (``.empty`` is True),
+    or only the ``currency`` column it adds. Neither is an estimate.
+    """
+    return (
+        isinstance(frame, pd.DataFrame)
+        and not frame.empty
+        and any(column in frame.columns for column in _ESTIMATE_COLUMNS)
+    )
+
+
 def _estimate_values(row, prefix: str) -> dict:
     """The stored columns of one estimate (``eps`` or ``revenue``) of a trend row.
 
@@ -1050,7 +1067,9 @@ class YFinanceEnricher:
             ee = t.earnings_estimate
             re = t.revenue_estimate
 
-            if not isinstance(ee, pd.DataFrame) or not isinstance(re, pd.DataFrame):
+            # Nothing is written unless both tables hold estimates: a refresh never
+            # replaces stored estimates with NULLs because Yahoo answered empty.
+            if not _holds_estimates(ee) or not _holds_estimates(re):
                 raise _StepSkipped("Yahoo returned no estimates")
             # Iterate over the common periods (0q, +1q, 0y, +1y)
             periods = ee.index.intersection(re.index)
