@@ -9,6 +9,9 @@ Design:
 - Stored in news_articles (PostgreSQL)
 - Redis cache of 30 minutes per (ticker, limit)
 - Graceful fallback: when a provider fails, the others carry on
+- NEWS_PROVIDERS chooses the providers; the websites that refuse every direct
+  connection (``requires_proxy_by_default``) are skipped without FONREX_PROXY_URL
+- A provider refused (HTTP 401/403) several times in a row is paused, with one warning
 """
 
 import asyncio
@@ -16,6 +19,7 @@ import difflib
 import json
 import logging
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Tuple
@@ -26,6 +30,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from database.ticker_suffix import listing_on, ticker_lookups
+from financials.providers.base import clear_refusal_status, last_refusal_status
 from models import Asset, AssetListing, AssetMapping, NewsArticle
 from news.providers.boursorama_news import BoursoramaNewsProvider
 from news.providers.google_finance_news import GoogleFinanceNewsProvider
@@ -35,6 +40,7 @@ from news.providers.msn_finance_news import MSNFinanceNewsProvider
 from news.providers.yfinance_news import YFinanceNewsProvider
 from news.providers.zonebourse_news import ZoneBourseNewsProvider
 from schemas.news import NewsArticleSchema, NewsFeedResponse, NewsResponse, RawNewsItem
+from settings import env_csv_subset, env_decimal, env_int
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +48,31 @@ logger = logging.getLogger(__name__)
 # applied before the articles are kept, so two languages are two answers.
 REDIS_NEWS_KEY = "news:{ticker}:{limit}:{language}"
 REDIS_FEED_KEY = "news:feed:{limit}:{language}"
-REDIS_NEWS_TTL = int(__import__("os").environ.get("NEWS_CACHE_TTL", 1800))
+REDIS_NEWS_TTL = env_int("NEWS_CACHE_TTL", 1800, minimum=1)
+
+# NEWS_PROVIDERS: comma-separated names of the providers to call (empty: all of them).
+NEWS_PROVIDERS_ENV_VAR = "NEWS_PROVIDERS"
+NEWS_PROVIDER_NAMES = (
+    "yfinance",
+    "google_finance",
+    "zonebourse",
+    "boursorama",
+    "investing_com",
+    "marketwatch",
+    "msn_finance",
+)
+# The names of the fundamentals providers of the same sites are accepted too.
+NEWS_PROVIDER_ALIASES = {
+    "yahoo": "yfinance",
+    "yahoofinance": "yfinance",
+    "googlefinance": "google_finance",
+    "investing": "investing_com",
+    "msn": "msn_finance",
+}
+
+# A provider refused (HTTP 401/403) this many times in a row is paused.
+PROVIDER_REFUSAL_LIMIT = 3
+NEWS_PROVIDER_COOLDOWN_SECONDS = 1800
 
 # Page found by a provider's own search: (canonical page URL, "isin_search" | "ticker_search").
 ResolvedPage = Tuple[str, str]
@@ -58,6 +88,56 @@ _UTM_PARAMS = {
     "mc_eid",
     "mc_cid",
 }
+
+
+class _ProviderPauses:
+    """The providers paused after repeated refusals, kept for the whole process.
+
+    A pause concerns the website, not one request or one ``NewsService``: the tests
+    build several services, and the application may one day build one per request.
+    """
+
+    def __init__(self) -> None:
+        self._refusals: Dict[str, int] = {}
+        self._paused_until: Dict[str, float] = {}
+
+    def is_paused(self, name: str) -> bool:
+        until = self._paused_until.get(name)
+        return until is not None and time.monotonic() < until
+
+    def succeeded(self, name: str) -> None:
+        self._refusals.pop(name, None)
+        self._paused_until.pop(name, None)
+
+    def refused(self, name: str, status: int) -> None:
+        """Count a refusal; the third in a row pauses the provider, with one warning."""
+        count = self._refusals.get(name, 0) + 1
+        self._refusals[name] = count
+        if count < PROVIDER_REFUSAL_LIMIT:
+            return
+        # A probe that is refused again pauses the provider again, silently.
+        first_pause = name not in self._paused_until
+        self._paused_until[name] = time.monotonic() + NEWS_PROVIDER_COOLDOWN_SECONDS
+        if first_pause:
+            logger.warning(
+                "[NewsService] Provider %s refused %d times in a row (HTTP %s); pausing it "
+                "for %d minutes. Configure FONREX_PROXY_URL or adjust %s to silence it "
+                "permanently.",
+                name,
+                count,
+                status,
+                NEWS_PROVIDER_COOLDOWN_SECONDS // 60,
+                NEWS_PROVIDERS_ENV_VAR,
+            )
+
+    def reset(self) -> None:
+        self._refusals.clear()
+        self._paused_until.clear()
+
+
+_PAUSES = _ProviderPauses()
+# The skipped proxy-only providers are announced once per process.
+_proxy_only_logged = False
 
 
 class NewsService:
@@ -79,7 +159,17 @@ class NewsService:
         self.db = db_session
         self._session_factory = session_factory
         self.redis = redis_client
-        self._providers = [P() for P in self.PROVIDERS]
+        chosen = env_csv_subset(NEWS_PROVIDERS_ENV_VAR, NEWS_PROVIDER_NAMES, NEWS_PROVIDER_ALIASES)
+        self._explicit = chosen is not None
+        self._providers = [
+            provider
+            for provider in (P() for P in self.PROVIDERS)
+            if chosen is None or provider.name in chosen
+        ]
+        # Read once, like NEWS_PROVIDERS: an invalid value warns at start-up, not per request.
+        self._dedup_similarity = float(
+            env_decimal("NEWS_DEDUP_SIMILARITY", "0.85", minimum="0", maximum="1")
+        )
 
     @asynccontextmanager
     async def _session(self):
@@ -262,7 +352,7 @@ class NewsService:
         finds by its own search is collected there under that name, to be stored.
         """
         tasks = []
-        for provider in self._providers:
+        for provider in self._active_providers():
             key = getattr(provider, "mapping_key", provider.name).lower()
             mapping_info = mappings.get(key) or mappings.get(provider.name.lower(), {})
             if (
@@ -309,13 +399,54 @@ class NewsService:
 
         return remember
 
+    def _active_providers(self) -> list:
+        """The providers to call now.
+
+        Without NEWS_PROVIDERS, the websites that refuse every direct connection
+        (``requires_proxy_by_default``) are left out unless a proxy covers them;
+        naming one in NEWS_PROVIDERS calls it without proxy. In both cases, a
+        provider paused after repeated refusals is left out until its pause ends.
+        """
+        global _proxy_only_logged
+        active = []
+        skipped = []
+        for provider in self._providers:
+            if not self._explicit and getattr(provider, "requires_proxy_by_default", False):
+                if not provider.uses_proxy():
+                    skipped.append(provider.name)
+                    continue
+            if _PAUSES.is_paused(provider.name):
+                continue
+            active.append(provider)
+        if skipped and not _proxy_only_logged:
+            _proxy_only_logged = True
+            logger.info(
+                "[NewsService] Skipping proxy-only news providers without FONREX_PROXY_URL: "
+                "%s (set FONREX_PROXY_URL or %s to override)",
+                ", ".join(skipped),
+                NEWS_PROVIDERS_ENV_VAR,
+            )
+        return active
+
     async def _safe_fetch(self, provider, **kwargs) -> List[RawNewsItem]:
-        """Wrapper making sure a provider never raises."""
+        """Wrapper making sure a provider never raises.
+
+        Each call runs in its own task (``asyncio.gather``): the refusal read after
+        ``fetch`` is the one of this call, never one of a concurrent request on the
+        same provider instance.
+        """
+        clear_refusal_status()
         try:
-            return await provider.fetch(**kwargs) or []
+            items = await provider.fetch(**kwargs) or []
         except Exception as exc:
             logger.warning("[NewsService] Provider %s failed: %s", provider.name, exc)
             return []
+        refusal = last_refusal_status()
+        if items or refusal is None:
+            _PAUSES.succeeded(provider.name)
+        else:
+            _PAUSES.refused(provider.name, refusal)
+        return items
 
     # ── Deduplication ────────────────────────────────────────────────────────
 
@@ -344,7 +475,7 @@ class NewsService:
         deduped = list(seen_urls.values())
 
         # Step 2 — similar titles
-        threshold = float(__import__("os").environ.get("NEWS_DEDUP_SIMILARITY", 0.85))
+        threshold = self._dedup_similarity
         final: List[RawNewsItem] = []
         for item in deduped:
             normalized_title = re.sub(r"[^\w\s]", "", item.title.lower())

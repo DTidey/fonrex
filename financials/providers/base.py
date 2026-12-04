@@ -19,6 +19,7 @@ import time
 import weakref
 from abc import ABC
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any, Optional, Union
 
 import httpx
@@ -50,6 +51,51 @@ _LIMITERS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[type, async
 
 HeadersArg = Union[dict, Callable[[], dict], None]
 
+# A website that answers with one of these statuses refuses the request itself
+# (anti-bot protection, missing credentials): ``last_refusal_status()`` gives it so
+# that a caller can pause a provider that is refused every time.
+REFUSAL_STATUSES = frozenset({401, 403})
+
+# Status (401/403) of the last refusal seen in the current asyncio task. A context
+# variable, not an attribute of the provider: one provider instance serves the
+# concurrent requests of the process, each in its own task, and one request must
+# never read the refusal of another.
+_REFUSAL_STATUS: ContextVar[Optional[int]] = ContextVar("provider_refusal_status", default=None)
+
+
+def note_refusal(status_code: int) -> None:
+    """Keep ``status_code`` for the current task when it is a refusal (401/403)."""
+    if status_code in REFUSAL_STATUSES:
+        _REFUSAL_STATUS.set(status_code)
+
+
+def last_refusal_status() -> Optional[int]:
+    """The refusal (401/403) seen in the current task since ``clear_refusal_status``."""
+    return _REFUSAL_STATUS.get()
+
+
+def clear_refusal_status() -> None:
+    """Forget the refusal of the current task, before a call whose refusals are counted."""
+    _REFUSAL_STATUS.set(None)
+
+
+# Names of one website: the fundamentals provider and the news provider of a site
+# are selected together by FONREX_PROXY_PROVIDERS, whichever of the two is named.
+_SAME_SITE_NAMES = (
+    frozenset({"investing", "investing_com"}),
+    frozenset({"msn", "msn_finance"}),
+    frozenset({"googlefinance", "google_finance"}),
+)
+
+
+def _site_names(provider_name: str) -> frozenset[str]:
+    """The lower-case names that select a provider in FONREX_PROXY_PROVIDERS."""
+    key = provider_name.lower()
+    for names in _SAME_SITE_NAMES:
+        if key in names:
+            return names
+    return frozenset({key})
+
 
 def configured_proxy_url(provider_name: str) -> Optional[str]:
     """Return the outbound proxy URL for a provider, or None for a direct connection."""
@@ -61,7 +107,7 @@ def configured_proxy_url(provider_name: str) -> Optional[str]:
         for name in (os.environ.get(PROXY_PROVIDERS_ENV_VAR) or "").split(",")
         if name.strip()
     }
-    if only and provider_name.lower() not in only:
+    if only and not _site_names(provider_name) & only:
         return None
     return url
 
@@ -173,6 +219,7 @@ class ProviderSession:
                 await asyncio.sleep(provider.retry_delay * (2**attempt))
                 continue
 
+            note_refusal(response.status_code)
             if response.status_code not in provider._RETRY_STATUSES or last_attempt:
                 return response
 
@@ -228,6 +275,9 @@ class BaseFinancialProvider(ABC):
     max_retries: int = 3
     retry_delay: float = 1.0  # seconds, multiplied by 2^attempt
     _semaphore: Optional[asyncio.Semaphore] = None  # shared between instances of the same provider
+    # A website that refuses every direct connection: the provider is useful behind
+    # FONREX_PROXY_URL only, and a news aggregator skips it otherwise.
+    requires_proxy_by_default: bool = False
 
     # HTTP status codes that trigger a retry
     _RETRY_STATUSES = {429, 500, 502, 503, 504}
@@ -254,6 +304,11 @@ class BaseFinancialProvider(ABC):
         if cls.name != BaseFinancialProvider.name:
             return cls.name
         return cls.__name__.removesuffix("Provider") or cls.__name__
+
+    @classmethod
+    def uses_proxy(cls) -> bool:
+        """Tell whether FONREX_PROXY_URL and FONREX_PROXY_PROVIDERS cover this provider."""
+        return configured_proxy_url(cls.provider_key()) is not None
 
     @classmethod
     def _limit(cls) -> asyncio.Semaphore:
@@ -377,6 +432,8 @@ class BaseFinancialProvider(ABC):
             if response.status_code == 200:
                 logger.debug("[%s] GET %s → 200 (%dms)", self.name, url, latency)
                 return response.text
+
+            note_refusal(response.status_code)
 
             if response.status_code in self._TERMINAL_STATUSES:
                 logger.warning(
@@ -513,6 +570,7 @@ class BaseFinancialProvider(ABC):
                     return resp.json()
                 except Exception:
                     return resp.text
+            note_refusal(resp.status_code)
             if resp.status_code in self._TERMINAL_STATUSES:
                 logger.warning("[%s] POST %s → %d (terminal)", self.name, url, resp.status_code)
                 return None
