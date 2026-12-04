@@ -1619,6 +1619,40 @@ class TestFetchEarningsTrend(_DatabaseTestCase):
                     self.enricher._fetch_earnings_trend(1, ticker, _PODD_INFO)
         self.assertEqual(self._rows(), {})
 
+    def _stored(self):
+        """Every stored column of the rows, per period."""
+        return {
+            period: {
+                column.name: getattr(row, column.name)
+                for column in EarningsTrend.__table__.columns
+                if column.name != "id"
+            }
+            for period, row in self._rows().items()
+        }
+
+    def test_an_estimate_table_without_estimates_leaves_the_stored_rows(self):
+        # yfinance builds a row per period even when Yahoo's estimate dicts are empty: the
+        # table has the period labels as its index and no column (or only "currency").
+        self.enricher._fetch_earnings_trend(1, _trend_ticker(), _PODD_INFO)
+        stored = self._stored()
+        self.assertEqual(stored["0y"]["period_end"], date(2026, 12, 31))
+        periods = ["0q", "+1q", "0y", "+1y"]
+        hollow = {
+            "no column": pd.DataFrame(index=periods),
+            "currency only": pd.DataFrame({"currency": "USD"}, index=periods),
+        }
+
+        for attribute in ("earnings_estimate", "revenue_estimate"):
+            for shape, frame in hollow.items():
+                with self.subTest(attribute=attribute, shape=shape):
+                    ticker = _trend_ticker()
+                    setattr(ticker, attribute, frame)
+
+                    with self.assertRaisesRegex(_StepSkipped, "Yahoo returned no estimates"):
+                        self.enricher._fetch_earnings_trend(1, ticker, _AAPL_INFO)
+
+                    self.assertEqual(self._stored(), stored)
+
 
 class TestEarningsTrendStep(_DatabaseTestCase):
     """The step inside enrich(): it gets info, and its outcome reaches the summary."""
@@ -1678,6 +1712,35 @@ class TestEarningsTrendStep(_DatabaseTestCase):
         self.assertFalse(result["earnings_trend"])
         self.assertEqual(result["skipped"]["earnings_trend"], "Yahoo returned no estimates")
         self.assertEqual(result["errors"], [])
+
+    def test_estimates_without_columns_are_skipped_and_keep_the_stored_rows(self):
+        first = _make_mock_ticker()
+        first.info.update(_PODD_INFO)
+        self.assertTrue(self._enrich(first)["earnings_trend"])
+        session = self.Session()
+        before = {
+            r.period: (r.period_end, r.eps_avg, r.revenue_avg) for r in session.query(EarningsTrend)
+        }
+        session.close()
+
+        for attribute in ("earnings_estimate", "revenue_estimate"):
+            with self.subTest(attribute=attribute):
+                ticker = _make_mock_ticker()
+                setattr(ticker, attribute, pd.DataFrame(index=["0q", "+1q", "0y", "+1y"]))
+
+                result = self._enrich(ticker)
+
+                self.assertFalse(result["earnings_trend"])
+                self.assertEqual(result["skipped"]["earnings_trend"], "Yahoo returned no estimates")
+                self.assertEqual(result["errors"], [])
+                session = self.Session()
+                after = {
+                    r.period: (r.period_end, r.eps_avg, r.revenue_avg)
+                    for r in session.query(EarningsTrend)
+                }
+                session.close()
+                self.assertEqual(after, before)
+                self.assertEqual(before["0y"][0], date(2026, 12, 31))
 
     def test_a_failure_reaches_the_errors(self):
         ticker = _make_mock_ticker()
