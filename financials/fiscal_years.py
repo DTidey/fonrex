@@ -30,10 +30,25 @@ FISCAL_YEAR_FIELDS: tuple[str, ...] = tuple(
 
 # When two statements give the same figure, the one that owns it is listed first.
 _STATEMENT_ORDER = {"income": 0, "balance": 1, "cashflow": 2}
+#: The lines from which ``FiscalYear.classified_balance_sheet`` guesses the presentation of a
+#: Yahoo balance sheet: a coverage of these lines filtered by that guess measures nothing.
+CURRENT_TOTALS = ("total_current_assets", "total_current_liabilities")
 
 
 class FiscalYear(SimpleNamespace):
     """The statements of one fiscal year: every column, ``None`` when not published."""
+
+    @property
+    def classified_balance_sheet(self) -> bool | None:
+        """Whether the balance sheet seems presented as current and non-current.
+
+        A guess from the lines Yahoo gives, which are not the facts of a filing: a
+        current total means yes; a total of assets without any current total probably
+        means a bank, an insurer or a presentation by liquidity; no balance sheet, None.
+        """
+        if any(getattr(self, line, None) is not None for line in CURRENT_TOTALS):
+            return True
+        return False if getattr(self, "total_assets", None) is not None else None
 
 
 def fiscal_years(rows: Iterable[Any], limit: int | None = None) -> list[FiscalYear]:

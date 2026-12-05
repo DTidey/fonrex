@@ -70,6 +70,19 @@ class TestFiguresOf:
         assert figures["stock_repurchases"] == Decimal(-60)
         assert figures["accounts_payable"] is None
 
+    def test_a_yahoo_balance_sheet_with_current_totals(self):
+        (latest,) = fiscal_years(yahoo_rows(date(2025, 12, 31), total_current_assets=Decimal(1800)))
+        assert latest.classified_balance_sheet is True
+
+    def test_a_yahoo_balance_sheet_without_current_totals_is_probably_unclassified(self):
+        (latest,) = fiscal_years(yahoo_rows(date(2025, 12, 31)))
+        assert latest.classified_balance_sheet is False
+
+    def test_a_yahoo_year_without_balance_sheet(self):
+        rows = [row for row in yahoo_rows(date(2025, 12, 31)) if row.statement_type != "balance"]
+        (latest,) = fiscal_years(rows)
+        assert latest.classified_balance_sheet is None
+
     def test_a_year_of_a_filing(self):
         figures = figures_of(filed_year(ppe_net=900))
         assert figures["ppe_net"] == Decimal(900)
@@ -94,6 +107,49 @@ class TestCoverage:
     def test_without_the_financial_sector(self):
         counts = coverage(self.latests(), without_financials=True, lines=("total_current_assets",))
         assert counts["yahoo"] == {"total_current_assets": (1, 1)}
+
+    def test_without_the_unclassified_balance_sheets(self):
+        latests = [
+            Latest("sec", 1, False, {"total_current_assets": Decimal(1)}, True),
+            # A bank whose sector Yahoo never gave: left out by its balance sheet.
+            Latest("sec", 2, False, {"total_current_assets": None}, False),
+            # No balance sheet: nothing says it is unclassified, it stays counted.
+            Latest("sec", 3, False, {"total_current_assets": None}, None),
+        ]
+        lines = ("total_current_assets",)
+        assert coverage(latests, lines=lines)["sec"] == {"total_current_assets": (1, 3)}
+        assert coverage(latests, without_financials=True, lines=lines)["sec"] == {
+            "total_current_assets": (1, 3)
+        }
+        assert coverage(latests, without_unclassified=True, lines=lines)["sec"] == {
+            "total_current_assets": (1, 2)
+        }
+
+    def test_yahoo_current_totals_are_not_counted_by_their_own_guess(self):
+        # Yahoo's presentation is guessed from its current totals: filtered by that
+        # guess, they would only count the years that hold them. The filings are read
+        # from their own facts, other lines of Yahoo stay counted.
+        latests = [
+            Latest("yahoo", 1, False, {"total_current_assets": Decimal(1), "ppe_net": None}, True),
+            Latest("yahoo", 2, False, {"total_current_assets": None, "ppe_net": Decimal(2)}, False),
+            Latest("sec", 1, False, {"total_current_assets": None, "ppe_net": None}, True),
+        ]
+        lines = ("total_current_assets", "total_current_liabilities", "ppe_net")
+        counts = coverage(latests, without_unclassified=True, lines=lines)
+        assert counts["yahoo"] == {
+            "total_current_assets": None,
+            "total_current_liabilities": None,
+            "ppe_net": (0, 1),
+        }
+        assert counts["sec"]["total_current_assets"] == (0, 1)
+        assert coverage(latests, lines=lines)["yahoo"]["total_current_assets"] == (1, 2)
+
+    def test_a_line_without_figure_in_the_table(self):
+        latests = [Latest("yahoo", 1, False, {"total_current_assets": Decimal(1)}, True)]
+        counts = coverage(latests, without_unclassified=True, lines=("total_current_assets",))
+        assert render(counts, "Classified").splitlines()[-1] == (
+            "| `total_current_assets` | n/a | — | — |"
+        )
 
     def test_the_table(self):
         counts = coverage(self.latests(), lines=("total_current_assets",))
@@ -126,10 +182,16 @@ class TestScript:
                 pass
 
         async def shares(session_factory, tickers):
-            return [(1, False), (2, True)]
+            return [(1, False), (2, True), (3, False)]
 
         async def latest_years(session_factory, instruments):
-            return [Latest("sec", 1, False, {"total_current_assets": Decimal(1)})]
+            # A financial company with current totals (2) and a company that presents
+            # its balance sheet by liquidity (3): each table leaves out another one.
+            return [
+                Latest("sec", 1, False, {"total_current_assets": Decimal(1)}, True),
+                Latest("sec", 2, True, {"total_current_assets": Decimal(2)}, True),
+                Latest("sec", 3, False, {"total_current_assets": None}, False),
+            ]
 
         monkeypatch.setattr(report.AsyncDatabaseResources, "create", lambda: Resources())
         monkeypatch.setattr(report, "shares", shares)
@@ -137,9 +199,37 @@ class TestScript:
 
         assert await report.main(["--json"]) == 0
         answer = json.loads(capsys.readouterr().out)
-        assert answer["instruments"] == 2
-        assert answer["all"]["sec"]["total_current_assets"] == [1, 1]
-        assert answer["all"]["sec"]["ppe_net"] == [0, 1]
+        assert answer["instruments"] == 3
+        assert answer["all"]["sec"]["total_current_assets"] == [2, 3]
+        assert answer["all"]["sec"]["ppe_net"] == [0, 3]
+        assert answer["non_financial"]["sec"]["total_current_assets"] == [1, 2]
+        assert answer["classified"]["sec"]["total_current_assets"] == [2, 2]
+        assert answer["classified"]["yahoo"]["total_current_assets"] is None  # n/a
+
+    async def test_the_three_tables(self, monkeypatch, capsys):
+        class Resources:
+            session_factory = None
+
+            async def close(self):
+                pass
+
+        async def shares(session_factory, tickers):
+            return [(1, False)]
+
+        async def latest_years(session_factory, instruments):
+            return [Latest("esef", 1, False, {"total_current_assets": Decimal(1)}, True)]
+
+        monkeypatch.setattr(report.AsyncDatabaseResources, "create", lambda: Resources())
+        monkeypatch.setattr(report, "shares", shares)
+        monkeypatch.setattr(report, "latest_years", latest_years)
+
+        assert await report.main([]) == 0
+        titles = [line for line in capsys.readouterr().out.splitlines() if line.startswith("###")]
+        assert titles == [
+            "### Every instrument",
+            "### Without banks and insurers",
+            "### Without unclassified balance sheets (Yahoo: guessed from its current totals)",
+        ]
 
     async def test_no_database(self, monkeypatch, capsys):
         monkeypatch.setattr(report.AsyncDatabaseResources, "create", lambda: None)

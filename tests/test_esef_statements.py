@@ -30,7 +30,13 @@ from financials.esef_statements import (
     report_end_of,
 )
 from financials.providers.esef import parse_filings, parse_xbrl_json
-from financials.xbrl_mapping import COLUMNS_BY_NAME, IFRS, FactRow, annual_statements
+from financials.xbrl_mapping import (
+    COLUMNS_BY_NAME,
+    IFRS,
+    MAPPED_CONCEPTS,
+    FactRow,
+    annual_statements,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "esef"
 TOTAL = "529900S21EQ1BO4ESM68"
@@ -154,35 +160,46 @@ class TestMapping:
         assert ifrs == concepts
 
 
+def rows_of_real_filing(path: Path, lei: str) -> list[FactRow]:
+    """Every fact of a real filing kept in the fixtures, as a row of the mapping.
+
+    The true period of the filing (``report_end``) stands for its date of filing.
+    """
+    report = parse_xbrl_json(path.read_text(encoding="utf-8"), lei, path.stem)
+    end = report_end_of(report)
+    return [
+        FactRow(
+            lei,
+            fact.prefix,
+            fact.name,
+            fact.unit,
+            fact.period_end,
+            fact.duration_days,
+            fact.period_start,
+            fact.value,
+            path.stem,
+            ESEF_FORM,
+            None,
+            None,
+            end,
+            None,
+        )
+        for fact in report.facts
+    ]
+
+
 def years_of_real_filings(lei: str) -> dict:
     """The fiscal years of the two real filings of a company kept in the fixtures.
 
-    The facts are read as ``EsefStatements`` stores them: the true period of the
-    filing (``report_end``) stands for its date of filing.
+    The facts are read as ``EsefStatements.stored_rows`` gives them: the concepts Fonrex
+    reads, for a fiscal year or at a date, never a half-year or a quarter.
     """
-    rows = []
-    for path in sorted(FIXTURES.glob(f"{lei}-*-ESEF-*.json")):
-        report = parse_xbrl_json(path.read_text(encoding="utf-8"), lei, path.stem)
-        end = report_end_of(report)
-        rows += [
-            FactRow(
-                lei,
-                fact.prefix,
-                fact.name,
-                fact.unit,
-                fact.period_end,
-                fact.duration_days,
-                fact.period_start,
-                fact.value,
-                path.stem,
-                ESEF_FORM,
-                None,
-                None,
-                end,
-                None,
-            )
-            for fact in report.facts
-        ]
+    rows = [
+        row
+        for path in sorted(FIXTURES.glob(f"{lei}-*-ESEF-*.json"))
+        for row in rows_of_real_filing(path, lei)
+        if is_annual(row.duration_days) and (row.taxonomy, row.concept) in MAPPED_CONCEPTS
+    ]
     return {year.period_end: year for year in annual_statements(rows)}
 
 
@@ -267,6 +284,30 @@ class TestNewLinesOfRealFilings:
             assert year.value(column) is None, column  # never zero
         assert year.value("income_before_tax") == Decimal("17065000000")
 
+    def test_a_bank_has_an_unclassified_balance_sheet(self):
+        # No current asset or liability is missing: BNP Paribas presents by liquidity.
+        for year in years_of_real_filings(BNP).values():
+            assert year.classified_balance_sheet is False, year.period_end
+
+    @pytest.mark.parametrize(
+        ("lei", "end"),
+        [
+            (TOTAL, date(2025, 12, 31)),
+            # Airbus and Pernod Ricard tag only the current totals other than held for sale.
+            (AIRBUS, date(2025, 12, 31)),
+            (PERNOD, date(2025, 6, 30)),
+        ],
+    )
+    def test_a_balance_sheet_presented_as_current_and_non_current(self, lei, end):
+        assert years_of_real_filings(lei)[end].classified_balance_sheet is True
+
+    def test_a_year_without_balance_sheet(self):
+        # The oldest year of Novo Nordisk comes from the comparative income statement
+        # of its 2020 report, which holds the balance sheets of 2019 and 2020 only.
+        year = years_of_real_filings(NOVO)[date(2018, 12, 31)]
+        assert year.value("total_assets") is None
+        assert year.classified_balance_sheet is None
+
     def test_an_income_before_tax_not_tagged_is_not_computed(self):
         # Airbus, TotalEnergies and Pernod Ricard tag the profit and the tax, not
         # their sum: the mapping reads published facts only.
@@ -275,6 +316,75 @@ class TestNewLinesOfRealFilings:
             assert year.value("net_income") is not None
             assert year.value("tax_provision") is not None
             assert year.value("income_before_tax") is None
+
+
+class TestIfrsConceptsOfExistingColumns:
+    """The depreciation and the receivables most IFRS filers tag, read from real filings.
+
+    The values are those of ``expected.json``, read straight from the facts.
+    """
+
+    @pytest.mark.parametrize(
+        ("lei", "end", "value"),
+        [
+            (AIRBUS, date(2025, 12, 31), "3133000000"),
+            (PERNOD, date(2025, 6, 30), "422000000"),
+            (BNP, date(2025, 12, 31), "8055000000"),
+        ],
+    )
+    def test_the_depreciation_of_the_cash_flow_statement(self, lei, end, value):
+        figure = years_of_real_filings(lei)[end].figures["depreciation_amortization"]
+        assert (figure.concept, figure.value) == (
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+            Decimal(value),
+        )
+
+    def test_never_the_depreciation_with_the_impairment_losses(self):
+        # TotalEnergies and Novo Nordisk tag only the adjustment that adds the
+        # impairment losses: a figure of another scope, left out.
+        for lei, end in ((TOTAL, date(2025, 12, 31)), (NOVO, date(2020, 12, 31))):
+            assert years_of_real_filings(lei)[end].value("depreciation_amortization") is None
+
+    @pytest.mark.parametrize(
+        ("lei", "end", "value"),
+        [
+            (TOTAL, date(2025, 12, 31), "18559000000"),
+            (NOVO, date(2020, 12, 31), "27734000000"),
+            (AIRBUS, date(2025, 12, 31), "5454000000"),
+        ],
+    )
+    def test_the_trade_receivables(self, lei, end, value):
+        figure = years_of_real_filings(lei)[end].figures["accounts_receivable"]
+        assert (figure.concept, figure.value) == ("CurrentTradeReceivables", Decimal(value))
+
+    def test_a_half_year_is_never_a_fiscal_year(self):
+        # Every fact of the half-year report of Novo Nordisk, unfiltered: its revenue
+        # covers 91 and 181 days, so no fiscal year ends at 2026-06-30 nor 2025-06-30.
+        path = FIXTURES / f"{NOVO}-2026-06-30-ESEF-DK-0.json"
+        assert annual_statements(rows_of_real_filing(path, NOVO)) == []
+
+    def test_the_trade_and_other_receivables_without_the_trade_ones(self):
+        figure = years_of_real_filings(PERNOD)[date(2025, 6, 30)].figures["accounts_receivable"]
+        assert (figure.concept, figure.value) == (
+            "TradeAndOtherCurrentReceivables",
+            Decimal("1484000000"),
+        )
+
+    def test_a_bank_has_no_trade_receivables(self):
+        assert years_of_real_filings(BNP)[date(2025, 12, 31)].value("accounts_receivable") is None
+
+    def test_the_narrow_lines_first(self):
+        receivables = tuple(
+            c for t, c in COLUMNS_BY_NAME["accounts_receivable"].concepts if t == IFRS
+        )
+        depreciation = tuple(
+            c for t, c in COLUMNS_BY_NAME["depreciation_amortization"].concepts if t == IFRS
+        )
+        assert receivables == ("CurrentTradeReceivables", "TradeAndOtherCurrentReceivables")
+        assert depreciation == (
+            "DepreciationAndAmortisationExpense",
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+        )
 
 
 class TestWithoutLei:

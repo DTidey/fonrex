@@ -13,7 +13,13 @@ filings.xbrl.org, and nothing is written. Run it after ``scripts/load_sec.py
 --force``, ``scripts/load_esef.py`` and an enrichment of the catalogue.
 
 Banks and insurers publish no current assets nor liabilities: a second table
-leaves out the instruments of the financial sector (``sector`` or ``gic_sector``).
+leaves out the instruments of the financial sector (``sector`` or ``gic_sector``,
+filled only for the instruments Yahoo enriched), a third the fiscal years whose
+balance sheet is not presented as current and non-current
+(``classified_balance_sheet``: read from the facts of a filing, guessed from the
+lines Yahoo gives), whatever the sector. Yahoo's guess is made from its current
+totals, so the third table gives no figure (``n/a``, ``null`` in JSON) for those
+lines of Yahoo: filtered by their own presence, they would read about 100 %.
 """
 
 from __future__ import annotations
@@ -35,7 +41,7 @@ from database.lifecycle import AsyncDatabaseResources
 from database.price_series import resolve_price_series_async
 from financials.esef_lei import LeiResolver, SqlLeiStore
 from financials.esef_statements import EsefStatements
-from financials.fiscal_years import fiscal_years
+from financials.fiscal_years import CURRENT_TOTALS, fiscal_years
 from financials.sec_cik import NO_STATEMENTS_QUOTE_TYPES, SecCikResolver, SecTableError, SqlCikStore
 from financials.sec_statements import SecStatements
 from models import Asset, FinancialStatement
@@ -71,6 +77,7 @@ class Latest:
     asset_id: int
     financial: bool
     figures: dict[str, Any]
+    classified: bool | None = None  # the balance sheet as current and non-current
 
 
 def figures_of(year: Any, lines: Iterable[str] = LINES) -> dict[str, Any]:
@@ -85,12 +92,23 @@ def is_financial(sector: str | None, gic_sector: str | None) -> bool:
 
 
 def coverage(
-    latests: Iterable[Latest], *, without_financials: bool = False, lines=LINES
-) -> dict[str, dict[str, tuple[int, int]]]:
-    """For each source and line: (instruments whose latest year holds it, instruments)."""
+    latests: Iterable[Latest],
+    *,
+    without_financials: bool = False,
+    without_unclassified: bool = False,
+    lines=LINES,
+) -> dict[str, dict[str, tuple[int, int] | None]]:
+    """For each source and line: (instruments whose latest year holds it, instruments).
+
+    ``without_unclassified`` leaves out a balance sheet known not to be presented as
+    current and non-current; a year without balance sheet (``None``) stays counted.
+    Yahoo's current totals are then ``None``: its guess is made from them.
+    """
     counts = {source: {line: [0, 0] for line in lines} for source in SOURCES}
     for latest in latests:
         if without_financials and latest.financial:
+            continue
+        if without_unclassified and latest.classified is False:
             continue
         for line in lines:
             cell = counts[latest.source][line]
@@ -98,21 +116,29 @@ def coverage(
             if latest.figures.get(line) is not None:
                 cell[0] += 1
     return {
-        source: {line: (filled, total) for line, (filled, total) in by_line.items()}
+        source: {
+            line: None
+            if without_unclassified and source == "yahoo" and line in CURRENT_TOTALS
+            else (filled, total)
+            for line, (filled, total) in by_line.items()
+        }
         for source, by_line in counts.items()
     }
 
 
-def _cell(filled: int, total: int) -> str:
+def _cell(counted: tuple[int, int] | None) -> str:
+    if counted is None:
+        return "n/a"
+    filled, total = counted
     if not total:
         return "—"
     return f"{round(100 * filled / total)} % ({filled}/{total})"
 
 
-def render(counts: dict[str, dict[str, tuple[int, int]]], title: str) -> str:
+def render(counts: dict[str, dict[str, tuple[int, int] | None]], title: str) -> str:
     lines = [f"### {title}", "", "| Line | Yahoo | SEC | ESEF |", "|---|---|---|---|"]
     for line in next(iter(counts.values())):
-        cells = " | ".join(_cell(*counts[source][line]) for source in SOURCES)
+        cells = " | ".join(_cell(counts[source][line]) for source in SOURCES)
         lines.append(f"| `{line}` | {cells} |")
     return "\n".join(lines)
 
@@ -182,7 +208,16 @@ async def latest_years(session_factory, instruments: list[tuple[int, bool]]) -> 
         years["esef"] = (await esef.annual(asset_id, refresh=False))[1]
         for source, of_source in years.items():
             if of_source:
-                found.append(Latest(source, asset_id, financial, figures_of(of_source[0])))
+                latest = of_source[0]
+                found.append(
+                    Latest(
+                        source,
+                        asset_id,
+                        financial,
+                        figures_of(latest),
+                        latest.classified_balance_sheet,
+                    )
+                )
     return found
 
 
@@ -199,13 +234,30 @@ async def main(argv: list[str] | None = None) -> int:
         await resources.close()
     every = coverage(latests)
     without = coverage(latests, without_financials=True)
+    classified = coverage(latests, without_unclassified=True)
     if arguments.json:
-        print(json.dumps({"instruments": len(instruments), "all": every, "non_financial": without}))
+        print(
+            json.dumps(
+                {
+                    "instruments": len(instruments),
+                    "all": every,
+                    "non_financial": without,
+                    "classified": classified,
+                }
+            )
+        )
     else:
         print(f"{len(instruments)} instruments; latest fiscal year of each source.\n")
         print(render(every, "Every instrument"))
         print()
         print(render(without, "Without banks and insurers"))
+        print()
+        print(
+            render(
+                classified,
+                "Without unclassified balance sheets (Yahoo: guessed from its current totals)",
+            )
+        )
     return 0
 
 
