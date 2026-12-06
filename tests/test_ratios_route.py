@@ -87,6 +87,29 @@ class FakePrices:
         }
 
 
+class FakeLevels:
+    """The stored GNP price-level index of FRED, and its readings."""
+
+    ROWS = [
+        (date(1968, 1, 1), Decimal("18.246")),
+        (date(2023, 1, 1), Decimal("122.361")),
+        (date(2024, 1, 1), Decimal("125.496")),
+    ]
+
+    def __init__(self, rows=None, failure=None):
+        self.rows = self.ROWS if rows is None else rows
+        self.failure = failure
+        self.refreshed = 0
+
+    async def refresh(self):
+        self.refreshed += 1
+        return type("Load", (), {"reason": self.failure})()
+
+    async def series(self, area, start=None, end=None):
+        assert area == "USA"
+        return list(self.rows)
+
+
 def service(statements=None, prices=None) -> RatiosService:
     return RatiosService(statements or FakeStatements(), prices or FakePrices())
 
@@ -137,6 +160,69 @@ class TestService:
         )
         # No rate stored at the end of 2024: no size, no score.
         assert result.years[1].scores["ohlson"].components["size"].reason.value == "no_fx_rate"
+
+    async def test_ohlson_reads_the_price_level_index_of_the_year_before(self):
+        levels = FakeLevels()
+        result = await RatiosService(FakeStatements(), FakePrices(), levels).scores("XYZ", years=2)
+        latest, before = (item.scores["ohlson"] for item in result.years)
+        index_2024 = Decimal("125.496") / Decimal("18.246") * 100
+        assert latest.components["size"].value == (Decimal("114388.1") / index_2024).ln()
+        assert "price-level index of 2024" in latest.notes[0]
+        # O about -0.63, a probability of about 35 %: above Ohlson's cut-off.
+        assert latest.zone == "likely_bankrupt"
+        assert float(latest.probability) == pytest.approx(0.3475790679818927)
+        assert "price-level index of 2023" in before.notes[0]
+        assert not result.price_level_missing
+        assert levels.refreshed == 0  # read again only when the service is told to
+
+    async def test_the_index_is_read_again_from_fred_once_per_request(self):
+        levels = FakeLevels()
+        statements = RatiosService(
+            FakeStatements(), FakePrices(), levels, refresh_price_levels=True
+        )
+        await statements.scores("XYZ", years=3)
+        assert levels.refreshed == 1
+
+    async def test_a_failed_reading_of_fred_keeps_the_stored_index(self):
+        levels = FakeLevels(failure="FRED did not answer")
+        statements = RatiosService(
+            FakeStatements(), FakePrices(), levels, refresh_price_levels=True
+        )
+        latest = (await statements.scores("XYZ", years=1)).years[0].scores["ohlson"]
+        assert latest.zone == "likely_bankrupt"
+        assert len(latest.notes) == 1
+
+    async def test_a_failed_reading_of_fred_without_index_stored_says_both(self):
+        levels = FakeLevels(rows=[], failure="FRED did not answer")
+        statements = RatiosService(
+            FakeStatements(), FakePrices(), levels, refresh_price_levels=True
+        )
+        result = await statements.scores("XYZ", years=1)
+        ohlson = result.years[0].scores["ohlson"]
+        assert ohlson.zone is None
+        assert ohlson.notes[1] == (
+            "no GNP price-level index stored: load it with scripts/load_short_rates.py "
+            "--source fred; last reading of FRED: FRED did not answer"
+        )
+        assert result.price_level_missing
+
+    async def test_the_index_of_an_earlier_year_is_said(self):
+        rows = [(date(1968, 1, 1), Decimal("18.246")), (date(2023, 1, 1), Decimal("122.361"))]
+        result = await RatiosService(FakeStatements(), FakePrices(), FakeLevels(rows)).scores(
+            "XYZ", years=1
+        )
+        ohlson = result.years[0].scores["ohlson"]
+        assert "price-level index of 2023" in ohlson.notes[0]
+        assert ohlson.notes[1] == (
+            "GNP price-level index of 2024 not published yet: the one of 2023 taken"
+        )
+        assert not result.price_level_missing
+
+    async def test_ohlson_without_store_of_the_index_says_so(self):
+        result = await service().scores("XYZ", years=1)
+        ohlson = result.years[0].scores["ohlson"]
+        assert ohlson.zone is None
+        assert ohlson.notes[1] == "no store of the GNP price-level index"
 
     async def test_a_bank_is_given_no_distress_or_manipulation_score(self):
         result = await service(FakeStatements(financial=True)).scores("JPM", years=1)
@@ -306,6 +392,16 @@ class TestScoresRoute:
         assert oldest["beneish"]["value"] is None
         assert oldest["beneish"]["reason"] == "missing_components"
         assert oldest["beneish"]["components"]["sgi"]["reason"] == "no_previous_year"
+
+    def test_an_answer_without_the_price_level_index_is_not_kept(self, client):
+        app.state.ratios_service = RatiosService(
+            FakeStatements(), FakePrices(), FakeLevels(rows=[])
+        )
+        client.get("/scores/XYZ?years=1")
+        assert app.state.redis_client.entries == {}
+        app.state.ratios_service = RatiosService(FakeStatements(), FakePrices(), FakeLevels())
+        client.get("/scores/XYZ?years=1")
+        assert list(app.state.redis_client.entries) == ["scores:XYZ:1y:::"]
 
     def test_cached_under_its_own_key(self, client):
         client.get("/ratios/XYZ")

@@ -55,7 +55,7 @@ from macro.fred_service import FREDService
 from macro.fx_rates import EcbExchangeRates
 from macro.long_rates import LongRateRepository
 from macro.risk_free_rates import RiskFreeRateRepository
-from macro.short_rates import OECD_LONG_SERIES, SONIA_SERIES, ShortRates
+from macro.short_rates import GNP_DEFLATOR_SERIES, OECD_LONG_SERIES, SONIA_SERIES, ShortRates
 from macro.treasury_curves import TreasuryCurves
 from monitoring.canary_monitor import CanaryMonitor
 from monitoring.validation_layer import ValidationLayer
@@ -303,6 +303,7 @@ SPECIALIZED_PROVIDER_SPECS = (
     ("treasury_provider", "Treasury", "financials.providers.treasury", "TreasuryProvider"),
     ("oecd_provider", "OECD", "financials.providers.oecd", "OECDProvider"),
     ("boe_provider", "BankOfEngland", "financials.providers.boe", "BankOfEnglandProvider"),
+    ("fred_provider", "FRED", "financials.providers.fred", "FredCsvProvider"),
     ("cftc_provider", "CFTC", "financials.providers.cftc", "CftcProvider"),
     ("esef_provider", "ESEF", "financials.providers.esef", "EsefProvider"),
     # The quarterly income statement of a listing: a series, not the snapshot of ratios that
@@ -638,9 +639,16 @@ async def startup_event(application: FastAPI):
     try:
         if async_resources:
             session_factory = async_resources.session_factory
+            fred_provider = getattr(state, "fred_provider", None)
             state.ratios_service = RatiosService(
                 StatementYears(session_factory, state.sec_statements, state.esef_statements),
                 FiscalYearPrices(session_factory, EcbExchangeRates(session_factory)),
+                ShortRates(
+                    session_factory,
+                    fred_provider.gnp_deflator if fred_provider is not None else None,
+                    series=GNP_DEFLATOR_SERIES,
+                ),
+                refresh_price_levels=fred_provider is not None,
             )
             logger.info("🧮 Ratios and scores started")
         else:
