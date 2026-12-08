@@ -533,7 +533,8 @@ class YFinanceEnricher:
                 # Profitability
                 "roe": _to_decimal(info.get("returnOnEquity")),
                 "roa": _to_decimal(info.get("returnOnAssets")),
-                "roic": _to_decimal(info.get("returnOnCapital")),
+                # No "roic": Yahoo publishes none (issue #65). The ROIC of a
+                # fiscal year is the one of ratios/engine.py (GET /ratios/{ticker}).
                 "net_margin": _to_decimal(info.get("profitMargins")),
                 "operating_margin": _to_decimal(info.get("operatingMargins")),
                 "gross_margin": _to_decimal(info.get("grossMargins")),

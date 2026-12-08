@@ -362,6 +362,16 @@ class TestFetchHighlights(_DatabaseTestCase):
         self.assertEqual(highlight.dividend_pay_date, date(2026, 8, 14))
         self.assertEqual(highlight.shares_short_date, date(2026, 9, 15))
 
+    def test_roic_is_never_read_from_yahoo(self):
+        """Issue #65: the ROIC of a fiscal year is the one of GET /ratios/{ticker}."""
+        mock_ticker = _make_mock_ticker()
+        mock_ticker.info["returnOnCapital"] = 0.15
+        self.enricher._fetch_highlights(1, mock_ticker.info)  # insert
+        self.enricher._fetch_highlights(1, mock_ticker.info)  # update
+
+        highlight = self.Session().query(FundamentalsHighlights).filter_by(asset_id=1).one()
+        self.assertIsNone(highlight.roic)
+
     def test_highlights_upsert(self):
         """The upsert must update, not duplicate."""
         mock_ticker = _make_mock_ticker()
