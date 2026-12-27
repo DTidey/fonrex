@@ -44,7 +44,7 @@ OVERLAP_SESSIONS = 70
 
 # Stored bars compared with a source that gives no adjusted close (TradingView). It has
 # no late dividend to tell, and its closes may differ slightly from Yahoo's: comparing
-# more of them would only make its bars replace a Yahoo history more often.
+# more of them would only make it refused more often next to a Yahoo history.
 UNADJUSTED_OVERLAP_SESSIONS = 5
 
 # Relative difference above which a stored price no longer matches the source.
@@ -165,12 +165,17 @@ def edge_bars(
     return sorted((dict(row._mapping) for row in rows), key=lambda bar: _day(bar["time"]))
 
 
+def _unadjusted(bars: list[dict[str, Any]]) -> bool:
+    """Whether the source gives no price adjusted for dividends (TradingView)."""
+    return all(bar["adj_close"] is None for bar in bars)
+
+
 def _comparable(
     edge: list[dict[str, Any]], fetched: list[dict[str, Any]], newest: bool
 ) -> list[dict[str, Any]]:
     """The bars of ``edge`` to compare with ``fetched``: those nearest to the new
     sessions only when the source gives no adjusted close."""
-    if any(bar["adj_close"] is not None for bar in fetched):
+    if not _unadjusted(fetched):
         return edge
     if newest:
         return edge[-UNADJUSTED_OVERLAP_SESSIONS:]
@@ -197,6 +202,27 @@ class SeriesFetch:
         return "; ".join(note for note in notes if note) or None
 
 
+def _not_replaced(result: dict[str, Any], compared: bool = True) -> SeriesFetch:
+    """The refusal of a source without adjusted close to replace adjusted prices, with
+    the note of the answer (why Yahoo was not the source)."""
+    source = result.get("source_used") or "the source"
+    why = (
+        f"The stored history does not match {source}, which gives no "
+        "dividend-adjusted price to replace it"
+        if compared
+        else f"The stored history has dividend-adjusted prices and {source} gives none "
+        "to replace them"
+    )
+    note = result.get("note")
+    return SeriesFetch(error=f"{why}: nothing was written" + (f" ({note})" if note else ""))
+
+
+def _no_usable_price(result: dict[str, Any]) -> SeriesFetch:
+    """The refusal of an answer whose bars all lack a price (``normalize_bars``)."""
+    source = result.get("source_used") or "the source"
+    return SeriesFetch(error=f"No usable price in the answer of {source}: nothing was written")
+
+
 Fetch = Callable[[date, date], Awaitable[Optional[dict[str, Any]]]]
 
 
@@ -209,6 +235,7 @@ async def fetch_on_one_basis(
     start: date,
     end: date,
     force_refresh: bool,
+    source: str = "auto",
 ) -> SeriesFetch:
     """Fetch the bars of ``start``..``end`` so that the series stays on one basis.
 
@@ -219,17 +246,23 @@ async def fetch_on_one_basis(
       (:data:`OVERLAP_SESSIONS`). If the source gives other figures for them, the
       stored range and the window are fetched again in one piece; if not, only
       the bars outside the stored range are kept.
-    - A series of an earlier scheme is right but for its dividends. When the source that
-      answers gives no adjusted close (TradingView, Yahoo being unavailable), it does not
-      replace the stored bars: they are completed as above, and the next ingestion asks
-      for the whole series again.
+    - A source that gives no adjusted close (TradingView, Yahoo being unavailable) never
+      replaces a series that has adjusted prices: nothing is written, and the next
+      ingestion compares or fetches the series again. Each request may fall back on its
+      own, so the bars of the full fetch are the ones checked. Only a forced refresh that
+      names TradingView as its ``source`` replaces them: a choice, not a fallback.
+    - A series of an earlier scheme is right but for its dividends: such a source
+      completes it as above, and the next ingestion asks for the whole series again. A
+      series without a scheme is not completed: its ``close`` is adjusted for dividends.
 
     A series fetched in one piece is to replace the stored range (``whole_series``).
     """
     stored = await run_sync(_in_session, get_session, stored_series, listing_id, resolution)
     reason: Optional[str] = None
     edge: list[dict[str, Any]] = []
-    forward = stored.count > 0 and start > stored.last
+    # The last stored session itself is asked again when the series is up to date but
+    # awaits its dividends: the sessions to add still come after it.
+    forward = stored.count > 0 and start >= stored.last
     if stored.count:
         if force_refresh:
             reason = "forced refresh"
@@ -264,9 +297,13 @@ async def fetch_on_one_basis(
     if not result or not result.get("bars"):
         return SeriesFetch(error=result.get("error") if result else "No data fetched")
     bars = normalize(result["bars"])
+    if not bars:
+        return _no_usable_price(result)
 
-    earlier_scheme = stored.adjusted and stored.scheme not in (None, ADJUSTMENT_SCHEME)
-    if earlier_scheme and not force_refresh and all(bar["adj_close"] is None for bar in bars):
+    protected = stored.adjusted and not (force_refresh and source == "tradingview")
+    if reason and protected and _unadjusted(bars):
+        if force_refresh or stored.scheme is None:
+            return _not_replaced(result, compared=False)
         reason = None
         edge = await run_sync(
             _in_session,
@@ -278,11 +315,8 @@ async def fetch_on_one_basis(
             UNADJUSTED_OVERLAP_SESSIONS,
         )
         if adjustment_changed(edge, bars):
-            return SeriesFetch(
-                error="The stored history does not match "
-                f"{result.get('source_used') or 'the source'}, which gives no "
-                "dividend-adjusted price to replace it: nothing was written"
-            )
+            return _not_replaced(result)
+        # They match: the comparison below finds no change, only the new sessions are kept.
 
     if edge and adjustment_changed(_comparable(edge, bars, forward), bars):
         # A split or a dividend the stored series does not know: the source has
@@ -296,6 +330,10 @@ async def fetch_on_one_basis(
                 "and could not be fetched again: nothing was written" + (f" ({why})" if why else "")
             )
         bars = normalize(result["bars"])
+        if not bars:
+            return _no_usable_price(result)
+        if protected and _unadjusted(bars):
+            return _not_replaced(result)
     elif edge:
         # The stored bars still match: only the new sessions are written.
         if forward:
