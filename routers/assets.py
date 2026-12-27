@@ -8,9 +8,11 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
 
 from cache.service import CacheService
 from concurrency import run_sync
+from database.listed_since import ListedSinceRepository, unknown_listing_date
 from database.price_series import session_date
 from database.query import QueryService
 from database.service import DatabaseService
@@ -19,8 +21,10 @@ from routers.dependencies import (
     get_cache_service,
     get_database_service,
     get_ingestion_service,
+    get_listed_since_repository,
     get_query_service,
 )
+from routers.historical import ISIN_QUERY_PATTERN
 
 router = APIRouter(tags=["Assets"])
 ISIN_PATTERN = re.compile(r"^[A-Z]{2}[A-Z0-9]{10}$")
@@ -79,6 +83,57 @@ async def search_listings(
         "count": len(listings),
         "listings": [db._listing_to_dict(listing) for listing in listings],
     }
+
+
+class ListingDateRequest(BaseModel):
+    """The first session of the listing on its exchange; ``null`` forgets it."""
+
+    listed_since: Optional[date]
+
+
+class ListingDateResponse(BaseModel):
+    ticker: str
+    isin: Optional[str]
+    currency: Optional[str]
+    exchange: Optional[str]
+    listed_since: Optional[date]
+    source: Optional[str]
+
+
+@router.put("/listings/{ticker}/listed-since", response_model=ListingDateResponse)
+async def put_listed_since(
+    ticker: str,
+    payload: ListingDateRequest,
+    currency: Optional[str] = Query(None, max_length=10, description="Currency of the listing"),
+    exchange: Optional[str] = Query(None, max_length=50, description="Exchange of the listing"),
+    isin: Optional[str] = Query(
+        None, pattern=ISIN_QUERY_PATTERN, description="ISIN of the instrument"
+    ),
+    dates: ListedSinceRepository = Depends(get_listed_since_repository),
+    ingestion_service: HistoricalIngestionService = Depends(get_ingestion_service),
+):
+    """Set by hand the day a listing started on its exchange (its source is ``manual``)."""
+    # A day of margin: the session may have opened where the date is already tomorrow's.
+    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+    if payload.listed_since and payload.listed_since > tomorrow:
+        raise HTTPException(status_code=422, detail="listed_since is in the future")
+    ticker = ticker.strip().upper()
+    stored = await dates.store(
+        ticker, payload.listed_since, currency=currency, exchange=exchange, isin=isin
+    )
+    if stored is None:
+        raise HTTPException(status_code=404, detail=f"No listing found for {ticker}")
+    # The warnings of /risk depend on this day, and AIR may have been asked as AIR.PA.
+    for name in sorted({ticker, stored.ticker.upper(), f"{stored.ticker.upper()}.*"}):
+        await ingestion_service.invalidate_cache(name)
+    return ListingDateResponse(
+        ticker=stored.ticker,
+        isin=stored.isin,
+        currency=stored.currency,
+        exchange=stored.exchange,
+        listed_since=stored.listed_since,
+        source=stored.source,
+    )
 
 
 def _invalid(message: str) -> JSONResponse:
@@ -208,6 +263,11 @@ async def get_eod(
         None,
         description="ISIN of the instrument, when several instruments share the ticker",
     ),
+    since_listing: bool = Query(
+        False,
+        description="Leave out the bars before the listing started on its exchange "
+        "(422 when that day is unknown)",
+    ),
     query_service: QueryService = Depends(get_query_service),
     ingestion_service: HistoricalIngestionService = Depends(get_ingestion_service),
     cache: Optional[CacheService] = Depends(get_cache_service),
@@ -218,6 +278,20 @@ async def get_eod(
 
     ticker = ticker.strip().upper()
     isin = isin.strip().upper() if isin else None
+    listed_since = None
+    if since_listing:
+        listed_since = await query_service.get_listed_since(ticker, currency, exchange, isin)
+        # Without a listing there is no bar: the usual 404 says it.
+        if listed_since is None and await query_service.get_series(
+            ticker, currency, exchange, isin
+        ):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "error": "Listing date unknown",
+                    "message": unknown_listing_date(ticker),
+                },
+            )
     cache_key = None
     if cache and cache.enabled:
         cache_key = cache.generate_key(
@@ -231,6 +305,8 @@ async def get_eod(
             currency=(currency or "").upper(),
             exchange=(exchange or "").upper(),
             isin=isin,
+            # The day itself: an answer of before a correction is not served.
+            since_listing=listed_since.isoformat() if listed_since else None,
         )
         cached = await run_sync(cache.get, cache_key)
         if cached:
@@ -245,9 +321,21 @@ async def get_eod(
 
     start_date, end_date = _period_bounds(period, from_date, to_date)
     resolution = _resolution(period)
+    if listed_since and end_date < listed_since:
+        # Nothing to read, and nothing an ingestion could bring.
+        return JSONResponse(
+            status_code=404,
+            content={
+                "error": "No data found",
+                "message": f"No data found for {ticker}",
+                "reason": f"{ticker} started on its exchange on {listed_since}, after the "
+                "requested period",
+            },
+        )
+    first_day = max(start_date, listed_since) if listed_since else start_date
     rows = await query_service.get_history(
         ticker,
-        start_date=start_date,
+        start_date=first_day,
         end_date=end_date,
         interval=resolution,
         currency=currency,
@@ -261,6 +349,7 @@ async def get_eod(
             ticker=ticker,
             resolution=resolution,
             source="auto",
+            # Not first_day: the whole period is stored, only the reading leaves bars out.
             from_date=start_date,
             to_date=end_date,
             currency=currency,
@@ -271,7 +360,7 @@ async def get_eod(
         if result.status in {"success", "up_to_date"}:
             rows = await query_service.get_history(
                 ticker,
-                start_date=start_date,
+                start_date=first_day,
                 end_date=end_date,
                 interval=resolution,
                 currency=currency,
